@@ -1,0 +1,347 @@
+"""Local FastAPI backend for the Upstox scanner dashboard."""
+
+import gzip
+import io
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+
+APP_DIR = Path(__file__).resolve().parent.parent
+SESSION_FILE = APP_DIR / ".data" / "upstox_session.json"
+TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
+PROFILE_URL = "https://api.upstox.com/v2/user/profile"
+NIFTY100_CSV_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv"
+UPSTOX_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
+UPSTOX_HISTORICAL_URL = "https://api.upstox.com/v3/historical-candle"
+REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback")
+INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None}
+
+app = FastAPI(title="Nifty Scanner API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+class LoginRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=300)
+    api_secret: str = Field(min_length=1, max_length=300)
+    request_token: str = Field(min_length=1, max_length=2000)
+
+
+class UserProfile(BaseModel):
+    user_name: str
+    user_id: str
+    products: list[str]
+    exchanges: list[str]
+
+
+def save_session(access_token: str, expires_at: Any = None) -> None:
+    """Persist the token locally so backend reloads do not require login."""
+    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = SESSION_FILE.with_suffix(".tmp")
+    temporary_file.write_text(
+        json.dumps({"access_token": access_token, "expires_at": expires_at}),
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(temporary_file, 0o600)
+    except OSError:
+        pass  # Windows uses filesystem ACLs rather than POSIX file modes.
+    temporary_file.replace(SESSION_FILE)
+
+
+def load_access_token() -> str | None:
+    if not SESSION_FILE.exists():
+        return None
+    try:
+        stored = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        token = stored.get("access_token")
+        return token if isinstance(token, str) and token else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def fetch_profile(access_token: str) -> dict[str, Any]:
+    try:
+        response = requests.get(
+            PROFILE_URL,
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Bearer {access_token}",
+            },
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Upstox profile service.") from exc
+
+    if response.status_code in (401, 403):
+        SESSION_FILE.unlink(missing_ok=True)
+        raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+    if not response.ok:
+        raise HTTPException(status_code=502, detail="Upstox could not load the user profile.")
+
+    try:
+        return response.json().get("data", {})
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=502, detail="Upstox returned an unreadable profile response.") from exc
+
+
+def public_profile(data: dict[str, Any]) -> dict[str, Any]:
+    """Return only fields requested by the dashboard; never return credentials."""
+    return {
+        "user_name": str(data.get("user_name") or "Not provided"),
+        "user_id": str(data.get("user_id") or "Not provided"),
+        "products": data.get("products") or [],
+        "exchanges": data.get("exchanges") or [],
+    }
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/login", response_model=UserProfile)
+def login(credentials: LoginRequest) -> dict[str, Any]:
+    """Exchange the one-time Upstox authorization code; keep the token server-side."""
+    try:
+        response = requests.post(
+            TOKEN_URL,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            data={
+                "code": credentials.request_token,
+                "client_id": credentials.api_key,
+                "client_secret": credentials.api_secret,
+                "redirect_uri": REDIRECT_URI,
+                "grant_type": "authorization_code",
+            },
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="Could not reach Upstox token service.") from exc
+
+    if not response.ok:
+        raise HTTPException(
+            status_code=400,
+            detail="Upstox rejected the authorization code or credentials. Codes are single-use; try a fresh login code.",
+        )
+    try:
+        token_data = response.json()
+        access_token = token_data.get("access_token")
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(status_code=502, detail="Upstox returned an unreadable token response.") from exc
+    if not access_token:
+        raise HTTPException(status_code=502, detail="Upstox did not return an access token.")
+
+    # Save before fetching profile so a hot-reload during development won't lose it.
+    save_session(access_token, token_data.get("expires_at"))
+    profile = fetch_profile(access_token)
+    return public_profile(profile)
+
+
+@app.get("/api/profile", response_model=UserProfile)
+def profile() -> dict[str, Any]:
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox first.")
+    return public_profile(fetch_profile(access_token))
+
+
+def get_nifty100_constituents() -> pd.DataFrame:
+    """Download the current Nifty 100 symbols and company names from NSE."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "Accept": "text/csv,*/*",
+        "Referer": "https://www.niftyindices.com/",
+    }
+    try:
+        response = requests.get(NIFTY100_CSV_URL, headers=headers, timeout=30)
+        response.raise_for_status()
+        frame = pd.read_csv(io.BytesIO(response.content))
+    except (requests.RequestException, pd.errors.ParserError) as exc:
+        raise HTTPException(status_code=502, detail="Could not download the official Nifty 100 constituent CSV.") from exc
+
+    columns = {str(name).strip().lower(): name for name in frame.columns}
+    symbol_column = columns.get("symbol")
+    company_column = columns.get("company name") or columns.get("company") or columns.get("name")
+    if symbol_column is None:
+        raise HTTPException(status_code=502, detail="The Nifty 100 CSV does not contain a Symbol column.")
+    if company_column is None:
+        frame["Company"] = frame[symbol_column]
+        company_column = "Company"
+    frame = frame[[symbol_column, company_column]].copy()
+    frame.columns = ["ticker", "company"]
+    frame["ticker"] = frame["ticker"].astype(str).str.strip().str.upper()
+    frame["company"] = frame["company"].astype(str).str.strip()
+    return frame.drop_duplicates("ticker").reset_index(drop=True)
+
+
+def get_upstox_instruments() -> dict[str, str]:
+    """Load Upstox instrument keys, caching the daily instrument master in memory."""
+    cached_at = INSTRUMENTS_CACHE["loaded_at"]
+    if cached_at and datetime.now() - cached_at < timedelta(hours=6):
+        return INSTRUMENTS_CACHE["rows"]
+    try:
+        response = requests.get(UPSTOX_INSTRUMENTS_URL, timeout=60)
+        response.raise_for_status()
+        data = json.loads(gzip.decompress(response.content).decode("utf-8"))
+    except (requests.RequestException, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=502, detail="Could not load Upstox's NSE instrument master.") from exc
+    mapping = {
+        item["trading_symbol"].upper(): item["instrument_key"]
+        for item in data
+        if item.get("segment") == "NSE_EQ"
+        and item.get("instrument_type") == "EQ"
+        and item.get("trading_symbol")
+        and item.get("instrument_key")
+    }
+    INSTRUMENTS_CACHE.update({"loaded_at": datetime.now(), "rows": mapping})
+    return mapping
+
+
+def scan_one_stock(
+    ticker: str,
+    company: str,
+    instrument_key: str,
+    access_token: str,
+    from_date: str,
+    to_date: str,
+    short_sma: int,
+    long_sma: int,
+    cutoff_date,
+) -> dict[str, Any] | None:
+    """Fetch daily history and return that ticker's latest recent crossover."""
+    url = f"{UPSTOX_HISTORICAL_URL}/{quote(instrument_key, safe='')}/days/1/{to_date}/{from_date}"
+    try:
+        response = requests.get(
+            url,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        print(f"Could not fetch historical candles for {ticker}: {exc}")
+        return None
+    if response.status_code in (401, 403):
+        raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+    if not response.ok:
+        return None
+    try:
+        candles = response.json().get("data", {}).get("candles", [])
+    except (ValueError, AttributeError):
+        return None
+    if not candles:
+        return None
+
+    frame = pd.DataFrame(candles, columns=["datetime", "open", "high", "low", "close", "volume", "oi"])
+    frame["date"] = pd.to_datetime(frame["datetime"]).dt.date
+    frame = frame.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+    frame["sma_short"] = frame["close"].rolling(short_sma).mean()
+    frame["sma_long"] = frame["close"].rolling(long_sma).mean()
+    frame["volume_average_20d"] = frame["volume"].rolling(20).mean()
+    previous_gap = (frame["sma_short"] - frame["sma_long"]).shift(1)
+    current_gap = frame["sma_short"] - frame["sma_long"]
+    bullish = (previous_gap <= 0) & (current_gap > 0)
+    bearish = (previous_gap >= 0) & (current_gap < 0)
+    frame["crossover"] = None
+    frame.loc[bullish, "crossover"] = "Bullish"
+    frame.loc[bearish, "crossover"] = "Bearish"
+    matches = frame[(frame["crossover"].notna()) & (frame["date"] >= cutoff_date)]
+    if matches.empty:
+        return None
+    row = matches.iloc[-1]
+    volume_average = row["volume_average_20d"]
+    volume_ratio = (float(row["volume"]) / float(volume_average) * 100) if pd.notna(volume_average) and volume_average else None
+    return {
+        "ticker": ticker,
+        "company": company,
+        "crossover_type": row["crossover"],
+        "crossover_date": row["date"].isoformat(),
+        "close": round(float(row["close"]), 2),
+        "sma_short": round(float(row["sma_short"]), 2),
+        "sma_long": round(float(row["sma_long"]), 2),
+        "volume": int(row["volume"]),
+        "volume_vs_20d_avg_pct": round(volume_ratio, 1) if volume_ratio is not None else None,
+    }
+
+
+@app.get("/api/signals")
+def signals(
+    short_sma: int = Query(default=6, ge=2, le=100),
+    long_sma: int = Query(default=30, ge=3, le=200),
+    lookback_days: int = Query(default=180, ge=1, le=3050),
+    max_stocks: int = Query(default=100, ge=1, le=100),
+) -> dict[str, Any]:
+    """Scan current Nifty 100 membership using the stored Upstox market-data token."""
+    if short_sma >= long_sma:
+        raise HTTPException(status_code=422, detail="Short SMA must be smaller than Long SMA.")
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before generating signals.")
+
+    constituents = get_nifty100_constituents()
+    instrument_keys = get_upstox_instruments()
+    mapped = [
+        (row.ticker, row.company, instrument_keys[row.ticker])
+        for row in constituents.itertuples(index=False)
+        if row.ticker in instrument_keys
+    ][:max_stocks]
+    if not mapped:
+        raise HTTPException(status_code=502, detail="No current Nifty 100 symbols matched Upstox NSE instruments.")
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    end_date = today - timedelta(days=1)  # Exclude today's still-forming daily candle.
+    cutoff_date = end_date - timedelta(days=lookback_days)
+    history_start = cutoff_date - timedelta(days=max(long_sma, 20) * 3)
+    if (end_date - history_start).days > 3650:
+        history_start = end_date - timedelta(days=3650)
+    results = []
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(
+                scan_one_stock, ticker, company, key, access_token,
+                history_start.isoformat(), end_date.isoformat(),
+                short_sma, long_sma, cutoff_date,
+            ) for ticker, company, key in mapped]
+            for future in as_completed(futures):
+                row = future.result()
+                if row:
+                    results.append(row)
+    except HTTPException:
+        SESSION_FILE.unlink(missing_ok=True)
+        raise
+    results.sort(key=lambda row: (row["crossover_date"], row["ticker"]), reverse=True)
+    for rank, row in enumerate(results, start=1):
+        row["rank"] = rank
+    return {
+        "signals": results,
+        "scanned_count": len(mapped),
+        "matched_count": len(results),
+        "unmapped_count": len(constituents) - len([row for row in constituents["ticker"] if row in instrument_keys]),
+        "lookback_days": lookback_days,
+        "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
+    }
+
+
+@app.post("/api/logout")
+def logout() -> dict[str, bool]:
+    SESSION_FILE.unlink(missing_ok=True)
+    return {"logged_out": True}

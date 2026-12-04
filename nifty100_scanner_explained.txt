@@ -1,0 +1,20 @@
+NIFTY 100 SMA SCANNER — SHORT EXPLANATION
+
+Scanner kya karta hai?
+Yeh script NSE se latest Nifty 100 stocks ki list leti hai, Upstox se unke daily prices laati hai, aur har stock par SMA 6 aur SMA 30 calculate karti hai. Jahan crossover milta hai, wahan signal ki date, closing price aur dono SMA values dikhati hai. Signals latest crossover date ke hisaab se rank hote hain aur CSV file mein save hote hain.
+
+Kaunsi strategy use hui hai?
+Simple Moving Average (SMA) crossover:
+- Bullish: SMA 6, SMA 30 ke neeche se upar cross kare.
+- Bearish: SMA 6, SMA 30 ke upar se neeche cross kare.
+
+Yeh basic trend-following strategy hai. Sideways market mein false signals aa sakte hain; signal profit ki guarantee nahi hai.
+
+Doosri strategies jo try kar sakte hain:
+- EMA crossover: recent prices ko zyada weight deta hai, isliye SMA se jaldi react kar sakta hai.
+- RSI: momentum aur possible overbought/oversold levels check karta hai.
+- MACD: trend aur momentum ke changes identify karta hai.
+- Breakout + volume: price resistance ke upar strong volume ke saath jaaye toh signal.
+- SMA + RSI filter: crossover tabhi accept karein jab RSI bhi chosen condition confirm kare.
+
+Note: Yeh scanner sirf analysis signals deta hai; trades automatically place nahi karta.
