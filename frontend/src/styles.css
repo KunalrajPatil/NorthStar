@@ -2904,3 +2904,131 @@ a:focus-visible {
     width: 100%;
   }
 }
+
+/* Backtest tab */
+.backtest-advanced-grid {
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.dual-input-row {
+  gap: 6px;
+}
+
+.dual-input-row input {
+  text-align: center;
+}
+
+.pnl-highlight.pos {
+  border-color: var(--mint-border);
+  background: linear-gradient(145deg, rgba(22, 54, 48, 0.35), #111827);
+}
+
+.pnl-highlight.neg {
+  border-color: var(--rose-border);
+  background: linear-gradient(145deg, rgba(84, 29, 43, 0.35), #111827);
+}
+
+.pnl-text-pos {
+  color: var(--mint) !important;
+}
+
+.pnl-text-neg {
+  color: var(--rose) !important;
+}
+
+.stat-sub {
+  display: block;
+  margin-top: 3px;
+  color: #7c8aa3;
+  font: 400 11px var(--mono);
+}
+
+.equity-card h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.equity-delta {
+  font: 500 13px var(--mono);
+}
+
+.equity-delta.pos {
+  color: var(--mint);
+}
+
+.equity-delta.neg {
+  color: var(--rose);
+}
+
+.equity-svg-wrap {
+  margin-top: 14px;
+  width: 100%;
+}
+
+.equity-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  cursor: crosshair;
+}
+
+.equity-axis-label {
+  fill: #708098;
+  font: 400 10.5px var(--mono);
+}
+
+.funnel-card {
+  padding: 14px 18px;
+}
+
+.funnel-strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(90px, 1fr));
+  gap: 10px;
+}
+
+.funnel-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0e1523;
+  padding: 10px 12px;
+}
+
+.funnel-item.accent {
+  border-color: var(--mint-border);
+  background: var(--mint-bg);
+}
+
+.funnel-item span {
+  display: block;
+  color: #808ea5;
+  font: 500 10.5px var(--mono);
+  margin-bottom: 4px;
+}
+
+.funnel-item strong {
+  color: #eef2f8;
+  font: 700 15px var(--heading);
+  font-variant-numeric: tabular-nums;
+}
+
+.funnel-item.accent strong {
+  color: var(--mint);
+}
+
+.empty-state {
+  padding: 30px 12px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .funnel-strip {
+    grid-template-columns: repeat(2, minmax(100px, 1fr));
+  }
+}

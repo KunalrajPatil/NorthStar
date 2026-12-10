@@ -17,11 +17,20 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.sleeping_stock_strategy import (
+    StrategyConfig,
+    UpstoxAuthError,
+    VALID_STRATEGY_MODES,
+    all_stocks_cached,
+    compute_warmup_start,
+    run_sleeping_backtest_pipeline,
+)
 from app.ut_bot_strategy import evaluate_ut_bot_strategy
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
 SESSION_FILE = APP_DIR / ".data" / "upstox_session.json"
+DAILY_CACHE_DIR = APP_DIR / ".data" / "daily_cache"
 TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
 PROFILE_URL = "https://api.upstox.com/v2/user/profile"
 NIFTY100_CSV_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv"
@@ -519,6 +528,133 @@ def ut_bot_strategy_scan(
         "sell_count": sum(1 for r in rows if r["signal"] == "SELL"),
         "missing_symbols": missing,
         "interval_minutes": interval,
+        "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
+    }
+
+
+@app.get("/api/backtest/sleeping-stock")
+def backtest_sleeping_stock(
+    strategy_mode: str = Query(default="sleeping_stock"),
+    years: float = Query(default=2.0, ge=0.5, le=5.0),
+    symbols: str = Query(default="", max_length=1500),
+    max_stocks: int = Query(default=100, ge=1, le=100),
+    initial_capital: float = Query(default=100000.0, ge=1000.0, le=100000000.0),
+    position_pct: float = Query(default=10.0, ge=1.0, le=100.0),
+    fee_pct: float = Query(default=0.0, ge=0.0, le=5.0),
+    rsi_length: int = Query(default=14, ge=2, le=100),
+    rsi_min: float = Query(default=65.0, ge=1.0, le=99.0),
+    rsi_max: float = Query(default=70.0, ge=1.0, le=99.0),
+    fast_length: int = Query(default=50, ge=5, le=200),
+    slow_length: int = Query(default=200, ge=10, le=400),
+    golden_cross_bars: int = Query(default=60, ge=1, le=300),
+    resistance_years: int = Query(default=3, ge=2, le=5),
+    retest_window: int = Query(default=20, ge=1, le=120),
+    retest_tolerance: float = Query(default=2.0, ge=0.1, le=20.0),
+    atr_multiplier: float = Query(default=2.0, ge=0.5, le=10.0),
+    min_2y_return: float = Query(default=-40.0, ge=-99.0, le=500.0),
+    max_2y_return: float = Query(default=50.0, ge=-99.0, le=1000.0),
+    min_5y_return: float = Query(default=-50.0, ge=-99.0, le=1000.0),
+    max_5y_return: float = Query(default=100.0, ge=-99.0, le=2000.0),
+    volume_multiple: float = Query(default=1.5, ge=1.0, le=10.0),
+    ut_key_value: float = Query(default=1.0, ge=0.1, le=20.0),
+    ut_atr_period: int = Query(default=10, ge=1, le=100),
+    ut_use_heikin: bool = Query(default=False),
+    refresh_cache: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Run Sleeping Stock, UT Bot Alerts, or Combined backtest across Nifty 100 or selected tickers."""
+    if strategy_mode not in VALID_STRATEGY_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"strategy_mode must be one of: {', '.join(VALID_STRATEGY_MODES)}.",
+        )
+    if fast_length >= slow_length:
+        raise HTTPException(status_code=422, detail="Fast DMA length must be smaller than Slow DMA length.")
+    if rsi_min > rsi_max:
+        raise HTTPException(status_code=422, detail="Minimum RSI must not exceed Maximum RSI.")
+    if min_2y_return > max_2y_return:
+        raise HTTPException(status_code=422, detail="Minimum 2-Year Return must not exceed Maximum 2-Year Return.")
+    if min_5y_return > max_5y_return:
+        raise HTTPException(status_code=422, detail="Minimum 5-Year Return must not exceed Maximum 5-Year Return.")
+
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before running a backtest.")
+
+    instrument_keys = get_upstox_instruments()
+    requested = [sym.strip().upper() for sym in symbols.split(",") if sym.strip()]
+
+    if requested:
+        unique_tickers = list(dict.fromkeys(requested))[:100]
+        mapped = [
+            (ticker, ticker, instrument_keys[ticker])
+            for ticker in unique_tickers
+            if ticker in instrument_keys
+        ]
+        missing = [ticker for ticker in unique_tickers if ticker not in instrument_keys]
+    else:
+        constituents = get_nifty100_constituents()
+        mapped = [
+            (row.ticker, row.company, instrument_keys[row.ticker])
+            for row in constituents.itertuples(index=False)
+            if row.ticker in instrument_keys
+        ][:max_stocks]
+        missing = [
+            row.ticker for row in constituents.itertuples(index=False) if row.ticker not in instrument_keys
+        ]
+
+    if not mapped:
+        raise HTTPException(status_code=400, detail="No valid NSE equity tickers matched Upstox instruments.")
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    end_date = today - timedelta(days=1)
+    start_date = end_date - timedelta(days=round(years * 365.25))
+    history_from_date = compute_warmup_start(start_date, resistance_years, strategy_mode, ut_atr_period)
+
+    symbols_only = [sym for sym, _, _ in mapped]
+    need_network = refresh_cache or not all_stocks_cached(symbols_only, DAILY_CACHE_DIR, history_from_date, end_date)
+    config = StrategyConfig(
+        strategy_mode=strategy_mode,
+        rsi_length=rsi_length,
+        rsi_min=rsi_min,
+        rsi_max=rsi_max,
+        fast_length=fast_length,
+        slow_length=slow_length,
+        resistance_years=resistance_years,
+        golden_cross_bars=golden_cross_bars,
+        min_2y_return=min_2y_return,
+        max_2y_return=max_2y_return,
+        min_5y_return=min_5y_return,
+        max_5y_return=max_5y_return,
+        volume_multiple=volume_multiple,
+        retest_tolerance=retest_tolerance,
+        retest_window=retest_window,
+        atr_multiplier=atr_multiplier,
+        ut_key_value=ut_key_value,
+        ut_atr_period=ut_atr_period,
+        ut_use_heikin=ut_use_heikin,
+        initial_capital=initial_capital,
+        position_pct=position_pct,
+        fee_pct=fee_pct,
+    )
+
+    try:
+        result = run_sleeping_backtest_pipeline(
+            mapped=mapped,
+            access_token=access_token if need_network else None,
+            cache_dir=DAILY_CACHE_DIR,
+            config=config,
+            start_date=start_date,
+            end_date=end_date,
+            refresh_cache=refresh_cache,
+        )
+    except UpstoxAuthError as exc:
+        SESSION_FILE.unlink(missing_ok=True)
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+
+    return {
+        **result,
+        "missing_symbols": missing,
+        "used_cache": not need_network,
         "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
     }
 

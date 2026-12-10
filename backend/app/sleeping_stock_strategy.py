@@ -2,19 +2,33 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, timedelta
 import math
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
+import requests
+
+UPSTOX_HISTORICAL_URL = "https://api.upstox.com/v3/historical-candle"
+
+
+class UpstoxAuthError(RuntimeError):
+    """Raised when Upstox rejects an access token with 401/403."""
+
+
+VALID_STRATEGY_MODES = ("sleeping_stock", "ut_bot", "sleeping_ut_bot")
 
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    """Parameters matching the Pine Script v6 strategy inputs and execution settings."""
+    """Parameters matching the Pine Script strategy inputs and execution settings."""
 
+    strategy_mode: str = "sleeping_stock"
     rsi_length: int = 14
     rsi_min: float = 65.0
     rsi_max: float = 70.0
@@ -31,6 +45,9 @@ class StrategyConfig:
     retest_window: int = 20
     atr_length: int = 14
     atr_multiplier: float = 2.0
+    ut_key_value: float = 1.0
+    ut_atr_period: int = 10
+    ut_use_heikin: bool = False
     initial_capital: float = 100000.0
     position_pct: float = 10.0
     fee_pct: float = 0.0  # One-way transaction cost (%) applied on buy and sell.
@@ -228,6 +245,48 @@ def prepare_indicators(frame: pd.DataFrame, config: StrategyConfig) -> pd.DataFr
         & (df["close"] > df["resistance"]).fillna(False)
         & df["volume_ok"].fillna(False)
     )
+
+    # ───── UT Bot Alerts (Pine v4: a = ut_key_value, c = ut_atr_period, h = ut_use_heikin) ─────
+    ut_atr = compute_tv_atr(df, config.ut_atr_period)
+    n_loss = config.ut_key_value * ut_atr
+    ut_src = (
+        (df["open"] + df["high"] + df["low"] + df["close"]) / 4.0
+        if config.ut_use_heikin
+        else df["close"]
+    )
+    src_vals = ut_src.to_numpy(dtype=float)
+    loss_vals = n_loss.to_numpy(dtype=float)
+    ut_stops = np.zeros(len(df), dtype=float)
+    ut_ready = np.zeros(len(df), dtype=bool)
+
+    for i in range(len(df)):
+        loss = loss_vals[i]
+        src = src_vals[i]
+        if math.isnan(loss) or math.isnan(src):
+            ut_stops[i] = 0.0 if i == 0 else ut_stops[i - 1]
+            continue
+        ut_ready[i] = True
+        prev_stop = 0.0 if i == 0 else ut_stops[i - 1]
+        prev_src = src if i == 0 else src_vals[i - 1]
+
+        if src > prev_stop and prev_src > prev_stop:
+            ut_stops[i] = max(prev_stop, src - loss)
+        elif src < prev_stop and prev_src < prev_stop:
+            ut_stops[i] = min(prev_stop, src + loss)
+        elif src > prev_stop:
+            ut_stops[i] = src - loss
+        else:
+            ut_stops[i] = src + loss
+
+    df["ut_src"] = ut_src
+    df["ut_stop"] = ut_stops
+    prev_src_s = df["ut_src"].shift(1)
+    prev_stop_s = df["ut_stop"].shift(1)
+    both_ready = pd.Series(ut_ready, index=df.index) & pd.Series(ut_ready, index=df.index).shift(1, fill_value=False)
+
+    # ema(src, 1) == src, so crossover(ema, stop) & src > stop simplifies cleanly.
+    df["ut_buy"] = both_ready & (prev_src_s <= prev_stop_s) & (df["ut_src"] > df["ut_stop"])
+    df["ut_sell"] = both_ready & (prev_src_s >= prev_stop_s) & (df["ut_src"] < df["ut_stop"])
     return df
 
 
@@ -235,18 +294,24 @@ def _step_exit_check(
     pos: _PositionState,
     row: Any,
     fee_rate: float,
+    strategy_mode: str = "sleeping_stock",
 ) -> dict[str, Any] | None:
-    """Evaluate stop-loss and 50 DMA exit rules on a bar after entry."""
+    """Evaluate exit rules on a bar after entry according to active strategy mode."""
     exit_price: float | None = None
     exit_reason: str | None = None
 
-    if row.low <= pos.trade_stop:
-        # Handle overnight gap down below stop conservatively at open price.
-        exit_price = float(row.open) if row.open < pos.trade_stop else float(pos.trade_stop)
-        exit_reason = "ATR Stop"
-    elif not math.isnan(row.dma50) and row.close < row.dma50:
-        exit_price = float(row.close)
-        exit_reason = "Close below 50 DMA"
+    if strategy_mode in ("ut_bot", "sleeping_ut_bot"):
+        if bool(row.ut_sell):
+            exit_price = float(row.close)
+            exit_reason = "UT Bot Sell"
+    else:
+        if row.low <= pos.trade_stop:
+            # Handle overnight gap down below stop conservatively at open price.
+            exit_price = float(row.open) if row.open < pos.trade_stop else float(pos.trade_stop)
+            exit_reason = "ATR Stop"
+        elif not math.isnan(row.dma50) and row.close < row.dma50:
+            exit_price = float(row.close)
+            exit_reason = "Close below 50 DMA"
 
     if exit_price is None or exit_reason is None:
         return None
@@ -357,6 +422,65 @@ def _update_setup_and_check_entry(
     return breakout_hit, retest_touch, retest_entry
 
 
+def _evaluate_entry(
+    setup: _SetupState,
+    row: Any,
+    bar_index: int,
+    config: StrategyConfig,
+    allow_entry: bool,
+) -> tuple[bool, bool, bool]:
+    """Evaluate entry signal for the active strategy_mode when flat."""
+    if config.strategy_mode == "ut_bot":
+        return False, False, bool(allow_entry and row.ut_buy)
+
+    if config.strategy_mode == "sleeping_ut_bot":
+        qualified = bool(row.sleeping_stock and row.trend_ok and row.price_above_50)
+        return False, False, bool(allow_entry and qualified and row.ut_buy)
+
+    return _update_setup_and_check_entry(setup, row, bar_index, config, allow_entry)
+
+
+def _build_position(
+    symbol: str,
+    company: str,
+    bar_index: int,
+    row: Any,
+    shares: float,
+    invested: float,
+    entry_fee: float,
+    setup: _SetupState,
+    config: StrategyConfig,
+) -> _PositionState:
+    """Create an open position state with initial stop matching the active strategy."""
+    if config.strategy_mode in ("ut_bot", "sleeping_ut_bot"):
+        trade_stop = float(row.ut_stop)
+        breakout_date = None
+        breakout_level = None
+        retest_low_val = None
+    else:
+        retest_low = setup.retest_low if setup.retest_low is not None else float(row.low)
+        trade_stop = min(retest_low, float(row.close) - float(row.atr) * config.atr_multiplier)
+        breakout_date = setup.breakout_date
+        breakout_level = setup.breakout_level
+        retest_low_val = setup.retest_low
+        setup.reset()
+
+    return _PositionState(
+        symbol=symbol,
+        company=company,
+        entry_bar=bar_index,
+        entry_date=row.date,
+        entry_price=float(row.close),
+        shares=shares,
+        allocated_capital=invested,
+        entry_fee=entry_fee,
+        trade_stop=trade_stop,
+        breakout_date=breakout_date,
+        breakout_level=breakout_level,
+        retest_low=retest_low_val,
+    )
+
+
 def simulate_single_stock(
     prepared_df: pd.DataFrame,
     symbol: str,
@@ -383,6 +507,8 @@ def simulate_single_stock(
         "breakout_signals": 0,
         "retest_touches": 0,
         "retest_entries": 0,
+        "ut_buy_signals": 0,
+        "ut_sell_signals": 0,
     }
 
     last_in_window_row = None
@@ -405,15 +531,19 @@ def simulate_single_stock(
                 funnel["resistance_break_bars"] += 1
             if row.volume_ok:
                 funnel["volume_ok_bars"] += 1
+            if row.ut_buy:
+                funnel["ut_buy_signals"] += 1
+            if row.ut_sell:
+                funnel["ut_sell_signals"] += 1
 
         if pos is not None:
-            closed = _step_exit_check(pos, row, fee_rate)
+            closed = _step_exit_check(pos, row, fee_rate, config.strategy_mode)
             if closed is not None:
                 cash += closed.pop("_gross_proceeds") - closed.pop("_exit_fee")
                 trades.append(closed)
                 pos = None
         else:
-            breakout_hit, retest_touch, retest_entry = _update_setup_and_check_entry(
+            breakout_hit, retest_touch, should_enter = _evaluate_entry(
                 setup, row, bar_index, config, allow_entry=in_window
             )
             if in_window:
@@ -422,7 +552,7 @@ def simulate_single_stock(
                 if retest_touch:
                     funnel["retest_touches"] += 1
 
-            if retest_entry:
+            if should_enter:
                 equity_now = cash
                 alloc = min(cash, equity_now * (config.position_pct / 100.0))
                 if alloc > 0 and row.close > 0:
@@ -430,24 +560,10 @@ def simulate_single_stock(
                     invested = alloc - entry_fee
                     shares = invested / float(row.close)
                     cash -= alloc
-                    retest_low = setup.retest_low if setup.retest_low is not None else float(row.low)
-                    trade_stop = min(retest_low, float(row.close) - float(row.atr) * config.atr_multiplier)
-                    pos = _PositionState(
-                        symbol=symbol,
-                        company=company,
-                        entry_bar=bar_index,
-                        entry_date=row.date,
-                        entry_price=float(row.close),
-                        shares=shares,
-                        allocated_capital=invested,
-                        entry_fee=entry_fee,
-                        trade_stop=trade_stop,
-                        breakout_date=setup.breakout_date,
-                        breakout_level=setup.breakout_level,
-                        retest_low=setup.retest_low,
+                    pos = _build_position(
+                        symbol, company, bar_index, row, shares, invested, entry_fee, setup, config
                     )
                     funnel["retest_entries"] += 1
-                    setup.reset()
 
         if in_window:
             mark_value = (pos.shares * float(row.close)) if pos is not None else 0.0
@@ -529,14 +645,14 @@ def simulate_portfolio(
             last_known_price[symbol] = float(row.close)
             last_known_row[symbol] = row
             pos = positions[symbol]
-            closed = _step_exit_check(pos, row, fee_rate)
+            closed = _step_exit_check(pos, row, fee_rate, config.strategy_mode)
             if closed is not None:
                 cash += closed.pop("_gross_proceeds") - closed.pop("_exit_fee")
                 trades.append(closed)
                 del positions[symbol]
                 exited_today.add(symbol)
 
-        # Phase 2: Update setups for flat stocks and collect valid retest entries.
+        # Phase 2: Update setups for flat stocks and collect valid entries.
         pending_entries: list[tuple[str, int, Any]] = []
         for symbol in sorted(stock_data.keys()):
             item = rows_by_stock_date[symbol].get(current_date)
@@ -547,10 +663,10 @@ def simulate_portfolio(
             last_known_row[symbol] = row
             if symbol in positions or symbol in exited_today:
                 continue
-            _b, _rt, retest_entry = _update_setup_and_check_entry(
+            _b, _rt, should_enter = _evaluate_entry(
                 setups[symbol], row, idx, config, allow_entry=in_window
             )
-            if retest_entry:
+            if should_enter:
                 pending_entries.append((symbol, idx, row))
 
         # Phase 3: Execute entries using `position_pct` of current portfolio equity.
@@ -574,25 +690,10 @@ def simulate_portfolio(
                 cash -= alloc
 
                 setup = setups[symbol]
-                retest_low = setup.retest_low if setup.retest_low is not None else float(row.low)
-                trade_stop = min(retest_low, float(row.close) - float(row.atr) * config.atr_multiplier)
                 company = stock_data[symbol][0]
-
-                positions[symbol] = _PositionState(
-                    symbol=symbol,
-                    company=company,
-                    entry_bar=idx,
-                    entry_date=row.date,
-                    entry_price=float(row.close),
-                    shares=shares,
-                    allocated_capital=invested,
-                    entry_fee=entry_fee,
-                    trade_stop=trade_stop,
-                    breakout_date=setup.breakout_date,
-                    breakout_level=setup.breakout_level,
-                    retest_low=setup.retest_low,
+                positions[symbol] = _build_position(
+                    symbol, company, idx, row, shares, invested, entry_fee, setup, config
                 )
-                setup.reset()
 
         if in_window:
             open_value = sum(pos.shares * last_known_price.get(sym, pos.entry_price) for sym, pos in positions.items())
@@ -714,3 +815,211 @@ def _max_drawdown_amt(equity_values: list[float]) -> float:
         if dd > max_dd:
             max_dd = dd
     return max_dd
+
+
+def fetch_daily_history_chunked(
+    session: requests.Session,
+    instrument_key: str,
+    from_date: date,
+    to_date: date,
+) -> pd.DataFrame:
+    """Fetch daily OHLCV candles from Upstox V3, chunking if span > 3600 days."""
+    encoded_key = quote(instrument_key, safe="")
+    all_candles: list[list[Any]] = []
+    chunk_end = to_date
+    max_chunk_days = 3600
+
+    while chunk_end >= from_date:
+        chunk_start = max(from_date, chunk_end - timedelta(days=max_chunk_days))
+        url = (
+            f"{UPSTOX_HISTORICAL_URL}/{encoded_key}/days/1/"
+            f"{chunk_end.isoformat()}/{chunk_start.isoformat()}"
+        )
+        response = session.get(url, timeout=30)
+        if response.status_code in (401, 403):
+            raise UpstoxAuthError("Upstox session expired. Please log in again.")
+        if response.ok:
+            candles = response.json().get("data", {}).get("candles", [])
+            if candles:
+                all_candles.extend(candles)
+        chunk_end = chunk_start - timedelta(days=1)
+
+    return normalize_candles_df(all_candles)
+
+
+def all_stocks_cached(symbols: list[str], cache_dir: Path, from_date: date, to_date: date) -> bool:
+    """Return True when every symbol has a local CSV cache covering [from_date, to_date]."""
+    for sym in symbols:
+        cache_path = cache_dir / f"{sym}.csv"
+        if not cache_path.exists():
+            return False
+        try:
+            cached = pd.read_csv(cache_path)
+            if cached.empty:
+                return False
+            dates = pd.to_datetime(cached["date"]).dt.date
+            if dates.min() > (from_date + timedelta(days=15)) or dates.max() < (to_date - timedelta(days=5)):
+                return False
+        except (OSError, ValueError, KeyError):
+            return False
+    return True
+
+
+def load_or_fetch_stock_candles(
+    session: requests.Session | None,
+    symbol: str,
+    instrument_key: str,
+    cache_dir: Path,
+    from_date: date,
+    to_date: date,
+    refresh_cache: bool,
+) -> tuple[str, pd.DataFrame]:
+    """Load cached daily candles when covering [from_date, to_date], else fetch from Upstox."""
+    cache_path = cache_dir / f"{symbol}.csv"
+    if not refresh_cache and cache_path.exists():
+        try:
+            cached = normalize_candles_df(pd.read_csv(cache_path))
+            if not cached.empty:
+                min_d = cached["date"].iloc[0]
+                max_d = cached["date"].iloc[-1]
+                if min_d <= (from_date + timedelta(days=15)) and max_d >= (to_date - timedelta(days=5)):
+                    return symbol, cached
+        except (OSError, ValueError, KeyError):
+            pass
+
+    if session is None:
+        return symbol, pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+
+    df = fetch_daily_history_chunked(session, instrument_key, from_date, to_date)
+    if not df.empty:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        df.to_csv(cache_path, index=False)
+    return symbol, df
+
+
+def compute_warmup_start(
+    start_date: date,
+    resistance_years: int,
+    strategy_mode: str = "sleeping_stock",
+    ut_atr_period: int = 10,
+) -> date:
+    """Compute earliest daily candle date needed for the selected strategy's indicator warmup."""
+    if strategy_mode == "ut_bot":
+        warmup_calendar_days = max(90, ut_atr_period * 4 + 30)
+        return start_date - timedelta(days=warmup_calendar_days)
+    warmup_bars = max(1260, resistance_years * 252 + 20)
+    warmup_calendar_days = int(warmup_bars * 1.55) + 60
+    return start_date - timedelta(days=warmup_calendar_days)
+
+
+def run_sleeping_backtest_pipeline(
+    mapped: list[tuple[str, str, str]],
+    access_token: str | None,
+    cache_dir: Path,
+    config: StrategyConfig,
+    start_date: date,
+    end_date: date,
+    refresh_cache: bool = False,
+    progress_callback: Any = None,
+) -> dict[str, Any]:
+    """Fetch/load candles for mapped instruments and run single-stock + portfolio backtests."""
+    history_from_date = compute_warmup_start(
+        start_date, config.resistance_years, config.strategy_mode, config.ut_atr_period
+    )
+
+    session: requests.Session | None = None
+    if access_token:
+        session = requests.Session()
+        session.headers.update({"Accept": "application/json", "Authorization": f"Bearer {access_token}"})
+
+    raw_frames: dict[str, tuple[str, pd.DataFrame]] = {}
+    company_map = {sym: comp for sym, comp, _ in mapped}
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {
+            pool.submit(
+                load_or_fetch_stock_candles,
+                session,
+                sym,
+                key,
+                cache_dir,
+                history_from_date,
+                end_date,
+                refresh_cache,
+            ): sym
+            for sym, _comp, key in mapped
+        }
+        done_count = 0
+        for future in as_completed(futures):
+            sym, df = future.result()
+            done_count += 1
+            if not df.empty:
+                raw_frames[sym] = (company_map[sym], df)
+            if progress_callback is not None:
+                progress_callback(done_count, len(mapped))
+
+    prepared_frames: dict[str, tuple[str, pd.DataFrame]] = {}
+    single_stock_rows: list[dict[str, Any]] = []
+    aggregate_funnel = {
+        "bars_evaluated": 0,
+        "sleeping_bars": 0,
+        "trend_ok_bars": 0,
+        "momentum_ok_bars": 0,
+        "resistance_break_bars": 0,
+        "volume_ok_bars": 0,
+        "breakout_signals": 0,
+        "retest_touches": 0,
+        "retest_entries": 0,
+        "ut_buy_signals": 0,
+        "ut_sell_signals": 0,
+    }
+    insufficient_history: list[str] = []
+
+    for sym in sorted(raw_frames.keys()):
+        comp, raw_df = raw_frames[sym]
+        prep_df = prepare_indicators(raw_df, config)
+        prepared_frames[sym] = (comp, prep_df)
+        res = simulate_single_stock(prep_df, sym, comp, config, start_date, end_date)
+        single_stock_rows.append(res["summary"])
+        for k, v in res["funnel"].items():
+            aggregate_funnel[k] += v
+        if (
+            config.strategy_mode != "ut_bot"
+            and res["funnel"]["bars_evaluated"] > 0
+            and prep_df["return_5y"].notna().sum() == 0
+        ):
+            insufficient_history.append(sym)
+
+    portfolio = simulate_portfolio(prepared_frames, config, start_date, end_date)
+    trades = portfolio["trades"]
+
+    # Attach portfolio trade counts and net P&L per symbol onto single-stock rows.
+    port_counts: dict[str, int] = {}
+    port_pnl: dict[str, float] = {}
+    for t in trades:
+        sym = t["symbol"]
+        port_counts[sym] = port_counts.get(sym, 0) + 1
+        port_pnl[sym] = port_pnl.get(sym, 0.0) + float(t["net_pnl"])
+
+    for row in single_stock_rows:
+        sym = row["symbol"]
+        row["portfolio_trades"] = port_counts.get(sym, 0)
+        row["portfolio_net_pnl"] = round(port_pnl.get(sym, 0.0), 2)
+
+    single_stock_rows.sort(
+        key=lambda r: (r["portfolio_net_pnl"], r["net_pnl"], r["breakout_signals"]),
+        reverse=True,
+    )
+
+    summary = portfolio["summary"]
+    summary["insufficient_history_count"] = len(insufficient_history)
+
+    return {
+        "summary": summary,
+        "funnel": aggregate_funnel,
+        "trades": trades,
+        "stocks": single_stock_rows,
+        "equity_curve": portfolio["equity_curve"],
+        "insufficient_history_symbols": insufficient_history,
+        "history_from_date": history_from_date.isoformat(),
+    }

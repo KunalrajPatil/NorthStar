@@ -158,6 +158,58 @@ class SleepingStockStrategyTests(unittest.TestCase):
         self.assertAlmostEqual(s["overall_net_pnl"], s["unrealized_pnl"], places=2)
         self.assertAlmostEqual(s["overall_net_pnl"], s["final_equity"] - s["initial_capital"], places=2)
 
+    def test_ut_bot_mode_executes_buy_and_sell_signals(self) -> None:
+        dates = make_daily_dates(120)
+        close = np.full(120, 100.0)
+        # Create a clear downtrend then sharp uptrend then drop so UT Bot flips BUY -> SELL.
+        for i in range(20, 45):
+            close[i] = 100.0 - (i - 20) * 1.0
+        for i in range(45, 75):
+            close[i] = 75.0 + (i - 45) * 1.5
+        for i in range(75, 120):
+            close[i] = 120.0 - (i - 75) * 1.5
+
+        df = pd.DataFrame({
+            "date": dates,
+            "open": close,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "volume": np.full(120, 1000.0),
+        })
+        cfg = StrategyConfig(strategy_mode="ut_bot", ut_key_value=1.0, ut_atr_period=10, ut_use_heikin=False)
+        prep = prepare_indicators(df, cfg)
+        res = simulate_single_stock(prep, "UT1", "UT Bot Test", cfg, dates[20], dates[-1])
+        closed = [t for t in res["trades"] if t["status"] == "CLOSED"]
+        self.assertGreaterEqual(len(closed), 1)
+        self.assertTrue(all(t["exit_reason"] == "UT Bot Sell" for t in closed))
+
+        # Heikin Ashi mode should also run cleanly and produce valid signals.
+        cfg_ha = StrategyConfig(strategy_mode="ut_bot", ut_key_value=1.5, ut_atr_period=10, ut_use_heikin=True)
+        prep_ha = prepare_indicators(df, cfg_ha)
+        port_ha = simulate_portfolio({"UT1": ("UT Bot HA", prep_ha)}, cfg_ha, dates[20], dates[-1])
+        self.assertGreaterEqual(port_ha["summary"]["total_trades"], 1)
+
+    def test_sleeping_ut_bot_gates_entries_by_sleeping_filter(self) -> None:
+        dates, df, b_idx = build_realistic_breakout_df()
+        # Engineer a pullback then rally after b_idx so UT Bot fires BUY during the sleeping uptrend.
+        for i in range(b_idx, b_idx + 5):
+            c = 113.0 - (i - b_idx) * 1.5
+            df.loc[i, ["open", "high", "low", "close"]] = [c + 0.2, c + 1.0, c - 1.0, c]
+        for i in range(b_idx + 5, b_idx + 20):
+            c = 107.0 + (i - b_idx - 5) * 1.6
+            df.loc[i, ["open", "high", "low", "close"]] = [c - 0.3, c + 1.0, c - 1.0, c]
+        for i in range(b_idx + 20, b_idx + 40):
+            c = 130.0 - (i - b_idx - 20) * 1.8
+            df.loc[i, ["open", "high", "low", "close"]] = [c + 0.3, c + 1.0, c - 1.0, c]
+
+        cfg = StrategyConfig(strategy_mode="sleeping_ut_bot", ut_key_value=1.0, ut_atr_period=10)
+        prep = prepare_indicators(df, cfg)
+        res = simulate_single_stock(prep, "SLUT", "Sleeping UT", cfg, dates[1346], dates[-1])
+        self.assertGreaterEqual(len(res["trades"]), 1)
+        closed = [t for t in res["trades"] if t["status"] == "CLOSED"]
+        self.assertTrue(all(t["exit_reason"] == "UT Bot Sell" for t in closed))
+
 
 if __name__ == "__main__":
     unittest.main()

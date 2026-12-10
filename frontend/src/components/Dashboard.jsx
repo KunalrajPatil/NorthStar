@@ -8,6 +8,7 @@ import {
   ChevronDown,
   CircleHelp,
   Command,
+  History,
   LayoutDashboard,
   LockKeyhole,
   LogOut,
@@ -18,6 +19,7 @@ import {
   UserRound,
   WalletCards,
 } from "lucide-react";
+import { BacktestPanel } from "./BacktestPanel";
 import { Brand } from "./Brand";
 import { LiveStrategyPanel } from "./LiveStrategyPanel";
 import { SetupGuideModal } from "./SetupGuideModal";
@@ -28,6 +30,7 @@ const TABS = [
   { id: "user", label: "User", icon: UserRound },
   { id: "signals", label: "Signals", icon: BarChart3 },
   { id: "live", label: "Live UT Bot", icon: Radio },
+  { id: "backtest", label: "Backtest", icon: History },
 ];
 
 export function Dashboard({
@@ -41,6 +44,8 @@ export function Dashboard({
   onScanUpdate,
   liveState,
   onLiveUpdate,
+  backtestState,
+  onBacktestUpdate,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -74,6 +79,7 @@ export function Dashboard({
 
   const currentTabLabel = TABS.find((tab) => tab.id === activeTab)?.label || "Overview";
   const signalCount = scanState.summary ? scanState.signals.length : null;
+  const backtestTradeCount = backtestState?.result?.summary ? backtestState.result.summary.total_trades : null;
 
   return (
     <div className="dashboard-layout">
@@ -109,6 +115,9 @@ export function Dashboard({
               )}
               {id === "live" && liveState.autoRefresh && (
                 <span className="nav-badge">LIVE</span>
+              )}
+              {id === "backtest" && backtestTradeCount !== null && (
+                <span className="nav-badge tabular">{backtestTradeCount}</span>
               )}
             </button>
           ))}
@@ -238,6 +247,8 @@ export function Dashboard({
                   ? "NIFTY 100 · DAILY SCAN"
                   : activeTab === "live"
                   ? "INTRADAY · 60S AUTO-REFRESH"
+                  : activeTab === "backtest"
+                  ? "NIFTY 100 · MULTI-YEAR BACKTEST"
                   : "ACCOUNT OVERVIEW"}
               </div>
               <h1>
@@ -247,6 +258,8 @@ export function Dashboard({
                   ? "Welcome to Northstar"
                   : activeTab === "live"
                   ? "UT Bot + 200 HMA"
+                  : activeTab === "backtest"
+                  ? "Strategy Backtest"
                   : "Market signals"}
               </h1>
               <p>
@@ -256,6 +269,8 @@ export function Dashboard({
                   ? "Your Upstox workspace is connected and ready to scan Nifty 100 daily trends."
                   : activeTab === "live"
                   ? "Live minute-by-minute BUY and SELL alerts from your TradingView Pine strategy."
+                  : activeTab === "backtest"
+                  ? "Simulate the Sleeping Stock Breakout + Retest Pine strategy across Nifty 100 and track overall P&L."
                   : "Scan Nifty 100 constituents for recent daily SMA crossovers and volume confirmation."}
               </p>
             </div>
@@ -294,6 +309,8 @@ export function Dashboard({
             <SignalsPanel scanState={scanState} onScanUpdate={onScanUpdate} />
           ) : activeTab === "live" ? (
             <LiveStrategyPanel liveState={liveState} onLiveUpdate={onLiveUpdate} />
+          ) : activeTab === "backtest" ? (
+            <BacktestPanel backtestState={backtestState} onBacktestUpdate={onBacktestUpdate} />
           ) : (
             <OverviewPanel
               profile={profile}

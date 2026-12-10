@@ -41,6 +41,38 @@ const INITIAL_LIVE_STATE = {
   autoRefresh: false,
 };
 
+const INITIAL_BACKTEST_STATE = {
+  params: {
+    strategyMode: "ut_bot",
+    years: 2,
+    symbols: "",
+    maxStocks: 100,
+    initialCapital: 100000,
+    positionPct: 10,
+    feePct: 0.0,
+    rsiLength: 14,
+    rsiMin: 65,
+    rsiMax: 70,
+    fastLength: 50,
+    slowLength: 200,
+    goldenCrossBars: 60,
+    resistanceYears: 3,
+    retestWindow: 20,
+    retestTolerance: 2.0,
+    atrMultiplier: 2.0,
+    min2YReturn: -40,
+    max2YReturn: 50,
+    min5YReturn: -50,
+    max5YReturn: 100,
+    volumeMultiple: 1.5,
+    utKeyValue: 1.0,
+    utAtrPeriod: 10,
+    utUseHeikin: false,
+    refreshCache: false,
+  },
+  result: null,
+};
+
 function App() {
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
@@ -51,6 +83,7 @@ function App() {
   const [error, setError] = useState("");
   const [scanState, setScanState] = useState(INITIAL_SCAN_STATE);
   const [liveState, setLiveState] = useState(INITIAL_LIVE_STATE);
+  const [backtestState, setBacktestState] = useState(INITIAL_BACKTEST_STATE);
 
   useEffect(() => {
     loadProfile(true);
@@ -108,6 +141,7 @@ function App() {
       setProfile(null);
       setScanState(INITIAL_SCAN_STATE);
       setLiveState(INITIAL_LIVE_STATE);
+      setBacktestState(INITIAL_BACKTEST_STATE);
       setActiveTab("overview");
     }
   }
@@ -142,6 +176,8 @@ function App() {
           onScanUpdate={setScanState}
           liveState={liveState}
           onLiveUpdate={setLiveState}
+          backtestState={backtestState}
+          onBacktestUpdate={setBacktestState}
         />
       )}
     </div>
