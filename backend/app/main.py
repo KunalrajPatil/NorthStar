@@ -17,6 +17,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.ut_bot_strategy import evaluate_ut_bot_strategy
+
 
 APP_DIR = Path(__file__).resolve().parent.parent
 SESSION_FILE = APP_DIR / ".data" / "upstox_session.json"
@@ -25,8 +27,10 @@ PROFILE_URL = "https://api.upstox.com/v2/user/profile"
 NIFTY100_CSV_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv"
 UPSTOX_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
 UPSTOX_HISTORICAL_URL = "https://api.upstox.com/v3/historical-candle"
+UPSTOX_INTRADAY_URL = "https://api.upstox.com/v3/historical-candle/intraday"
 REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback")
 INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None}
+HIST_MINUTE_CACHE: dict[tuple[str, int, str], list[list[Any]]] = {}
 
 app = FastAPI(title="Nifty Scanner API", version="1.0.0")
 app.add_middleware(
@@ -337,6 +341,184 @@ def signals(
         "matched_count": len(results),
         "unmapped_count": len(constituents) - len([row for row in constituents["ticker"] if row in instrument_keys]),
         "lookback_days": lookback_days,
+        "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
+    }
+
+
+def fetch_minute_candles(
+    instrument_key: str,
+    access_token: str,
+    interval: int,
+    today_date,
+) -> list[list[Any]]:
+    """Combine cached prior-day minute candles with today's live intraday candles."""
+    today_iso = today_date.isoformat()
+    cache_key = (instrument_key, interval, today_iso)
+    historical_candles = HIST_MINUTE_CACHE.get(cache_key)
+
+    if historical_candles is None:
+        end_date = today_date - timedelta(days=1)
+        lookback_days = 27 if interval <= 15 else 55
+        start_date = end_date - timedelta(days=lookback_days)
+        hist_url = (
+            f"{UPSTOX_HISTORICAL_URL}/{quote(instrument_key, safe='')}"
+            f"/minutes/{interval}/{end_date.isoformat()}/{start_date.isoformat()}"
+        )
+        try:
+            hist_resp = requests.get(
+                hist_url,
+                headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+                timeout=30,
+            )
+        except requests.RequestException:
+            hist_resp = None
+
+        if hist_resp is not None and hist_resp.status_code in (401, 403):
+            raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+        if hist_resp is not None and hist_resp.ok:
+            try:
+                historical_candles = hist_resp.json().get("data", {}).get("candles", []) or []
+                HIST_MINUTE_CACHE[cache_key] = historical_candles
+            except (ValueError, AttributeError):
+                historical_candles = []
+        else:
+            historical_candles = []
+
+    intraday_url = f"{UPSTOX_INTRADAY_URL}/{quote(instrument_key, safe='')}/minutes/{interval}"
+    intraday_candles: list[list[Any]] = []
+    try:
+        intra_resp = requests.get(
+            intraday_url,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+            timeout=20,
+        )
+        if intra_resp.status_code in (401, 403):
+            raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+        if intra_resp.ok:
+            intraday_candles = intra_resp.json().get("data", {}).get("candles", []) or []
+    except requests.RequestException:
+        intraday_candles = []
+
+    return historical_candles + intraday_candles
+
+
+def scan_ut_bot_stock(
+    ticker: str,
+    company: str,
+    instrument_key: str,
+    access_token: str,
+    interval: int,
+    today_date,
+    ut_keyvalue: float,
+    ut_atrperiod: int,
+    ut_heikin: bool,
+    hma_length: int,
+    fast_ema: int,
+    slow_ema: int,
+    lookback_bars: int,
+) -> dict[str, Any] | None:
+    candles = fetch_minute_candles(instrument_key, access_token, interval, today_date)
+    return evaluate_ut_bot_strategy(
+        candles=candles,
+        ticker=ticker,
+        company=company,
+        key_value=ut_keyvalue,
+        atr_period=ut_atrperiod,
+        use_heikin=ut_heikin,
+        hma_length=hma_length,
+        fast_ema_len=fast_ema,
+        slow_ema_len=slow_ema,
+        lookback_bars=lookback_bars,
+    )
+
+
+@app.get("/api/strategy/ut-bot")
+def ut_bot_strategy_scan(
+    symbols: str = Query(default="", max_length=1500),
+    interval: int = Query(default=5, ge=1, le=60),
+    ut_keyvalue: float = Query(default=5.0, ge=0.5, le=20.0),
+    ut_atrperiod: int = Query(default=21, ge=2, le=100),
+    ut_heikin: bool = Query(default=False),
+    hma_length: int = Query(default=200, ge=10, le=300),
+    fast_ema: int = Query(default=10, ge=2, le=100),
+    slow_ema: int = Query(default=20, ge=3, le=200),
+    lookback_bars: int = Query(default=20, ge=1, le=100),
+    max_stocks: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    """Run the Magic SwingEdge + UT Bot + 200 HMA strategy on live intraday candles."""
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before running live signals.")
+
+    instrument_keys = get_upstox_instruments()
+    requested = [sym.strip().upper() for sym in symbols.split(",") if sym.strip()]
+
+    if requested:
+        unique_tickers = list(dict.fromkeys(requested))[:50]
+        mapped = [
+            (ticker, ticker, instrument_keys[ticker])
+            for ticker in unique_tickers
+            if ticker in instrument_keys
+        ]
+        missing = [ticker for ticker in unique_tickers if ticker not in instrument_keys]
+    else:
+        constituents = get_nifty100_constituents()
+        mapped = [
+            (row.ticker, row.company, instrument_keys[row.ticker])
+            for row in constituents.itertuples(index=False)
+            if row.ticker in instrument_keys
+        ][:max_stocks]
+        missing = []
+
+    if not mapped:
+        raise HTTPException(status_code=400, detail="No valid NSE equity tickers matched Upstox instruments.")
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    rows: list[dict[str, Any]] = []
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [
+                pool.submit(
+                    scan_ut_bot_stock,
+                    ticker,
+                    company,
+                    key,
+                    access_token,
+                    interval,
+                    today,
+                    ut_keyvalue,
+                    ut_atrperiod,
+                    ut_heikin,
+                    hma_length,
+                    fast_ema,
+                    slow_ema,
+                    lookback_bars,
+                )
+                for ticker, company, key in mapped
+            ]
+            for future in as_completed(futures):
+                result = future.result()
+                if result:
+                    rows.append(result)
+    except HTTPException:
+        SESSION_FILE.unlink(missing_ok=True)
+        raise
+
+    # Sort active BUY/SELL signals first (most recent bar first), then remaining watched symbols.
+    rows.sort(
+        key=lambda item: (
+            0 if item["signal"] in ("BUY", "SELL") else 1,
+            item["bars_ago"] if item["bars_ago"] is not None else 9999,
+            item["ticker"],
+        )
+    )
+    return {
+        "results": rows,
+        "scanned_count": len(mapped),
+        "buy_count": sum(1 for r in rows if r["signal"] == "BUY"),
+        "sell_count": sum(1 for r in rows if r["signal"] == "SELL"),
+        "missing_symbols": missing,
+        "interval_minutes": interval,
         "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
     }
 

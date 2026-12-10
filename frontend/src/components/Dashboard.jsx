@@ -11,6 +11,7 @@ import {
   LayoutDashboard,
   LockKeyhole,
   LogOut,
+  Radio,
   RefreshCw,
   ShieldCheck,
   TrendingUp,
@@ -18,6 +19,7 @@ import {
   WalletCards,
 } from "lucide-react";
 import { Brand } from "./Brand";
+import { LiveStrategyPanel } from "./LiveStrategyPanel";
 import { SetupGuideModal } from "./SetupGuideModal";
 import { SignalsPanel } from "./SignalsPanel";
 
@@ -25,6 +27,7 @@ const TABS = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "user", label: "User", icon: UserRound },
   { id: "signals", label: "Signals", icon: BarChart3 },
+  { id: "live", label: "Live UT Bot", icon: Radio },
 ];
 
 export function Dashboard({
@@ -36,6 +39,8 @@ export function Dashboard({
   loading,
   scanState,
   onScanUpdate,
+  liveState,
+  onLiveUpdate,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -101,6 +106,9 @@ export function Dashboard({
               <span>{label}</span>
               {id === "signals" && signalCount !== null && (
                 <span className="nav-badge tabular">{signalCount}</span>
+              )}
+              {id === "live" && liveState.autoRefresh && (
+                <span className="nav-badge">LIVE</span>
               )}
             </button>
           ))}
@@ -226,13 +234,19 @@ export function Dashboard({
           <div className="page-heading">
             <div>
               <div className="form-kicker">
-                {activeTab === "signals" ? "NIFTY 100 · DAILY SCAN" : "ACCOUNT OVERVIEW"}
+                {activeTab === "signals"
+                  ? "NIFTY 100 · DAILY SCAN"
+                  : activeTab === "live"
+                  ? "INTRADAY · 60S AUTO-REFRESH"
+                  : "ACCOUNT OVERVIEW"}
               </div>
               <h1>
                 {activeTab === "user"
                   ? "Your profile"
                   : activeTab === "overview"
                   ? "Welcome to Northstar"
+                  : activeTab === "live"
+                  ? "UT Bot + 200 HMA"
                   : "Market signals"}
               </h1>
               <p>
@@ -240,6 +254,8 @@ export function Dashboard({
                   ? "Your Upstox account details and enabled segments, all in one place."
                   : activeTab === "overview"
                   ? "Your Upstox workspace is connected and ready to scan Nifty 100 daily trends."
+                  : activeTab === "live"
+                  ? "Live minute-by-minute BUY and SELL alerts from your TradingView Pine strategy."
                   : "Scan Nifty 100 constituents for recent daily SMA crossovers and volume confirmation."}
               </p>
             </div>
@@ -276,6 +292,8 @@ export function Dashboard({
             <UserPanel profile={profile} initials={initials} />
           ) : activeTab === "signals" ? (
             <SignalsPanel scanState={scanState} onScanUpdate={onScanUpdate} />
+          ) : activeTab === "live" ? (
+            <LiveStrategyPanel liveState={liveState} onLiveUpdate={onLiveUpdate} />
           ) : (
             <OverviewPanel
               profile={profile}

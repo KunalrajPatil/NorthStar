@@ -22,6 +22,25 @@ const INITIAL_SCAN_STATE = {
   summary: null,
 };
 
+const INITIAL_LIVE_STATE = {
+  params: {
+    symbols: "RELIANCE,TCS,HDFCBANK,INFY,ICICIBANK,SBIN,LT,AXISBANK",
+    interval: 5,
+    utKeyValue: 5.0,
+    utAtrPeriod: 21,
+    utHeikin: false,
+    hmaLength: 200,
+    fastEma: 10,
+    slowEma: 20,
+    lookbackBars: 20,
+    maxStocks: 20,
+  },
+  results: [],
+  summary: null,
+  alertLog: [],
+  autoRefresh: false,
+};
+
 function App() {
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
@@ -31,6 +50,7 @@ function App() {
   const [profileLoading, setProfileLoading] = useState(false);
   const [error, setError] = useState("");
   const [scanState, setScanState] = useState(INITIAL_SCAN_STATE);
+  const [liveState, setLiveState] = useState(INITIAL_LIVE_STATE);
 
   useEffect(() => {
     loadProfile(true);
@@ -87,6 +107,7 @@ function App() {
     } finally {
       setProfile(null);
       setScanState(INITIAL_SCAN_STATE);
+      setLiveState(INITIAL_LIVE_STATE);
       setActiveTab("overview");
     }
   }
@@ -119,6 +140,8 @@ function App() {
           loading={profileLoading}
           scanState={scanState}
           onScanUpdate={setScanState}
+          liveState={liveState}
+          onLiveUpdate={setLiveState}
         />
       )}
     </div>
