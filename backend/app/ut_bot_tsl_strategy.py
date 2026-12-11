@@ -99,6 +99,257 @@ def _format_ts(ts: pd.Timestamp, is_intraday: bool) -> str:
     return ts.strftime("%Y-%m-%d %H:%M") if is_intraday else ts.strftime("%Y-%m-%d")
 
 
+@dataclass
+class TslPositionTracker:
+    """Mutable position + stepped trailing stop state shared by backtest and paper trading."""
+
+    side: int = 0  # 1 = Long, -1 = Short, 0 = Flat
+    entry_price: float | None = None
+    entry_time: str | None = None
+    entry_fee: float = 0.0
+    initial_sl: float | None = None
+    active_sl: float | None = None
+    active_target: float | None = None
+    applied_steps: int = 0
+
+    def reset(self) -> None:
+        self.side = 0
+        self.entry_price = None
+        self.entry_time = None
+        self.entry_fee = 0.0
+        self.initial_sl = None
+        self.active_sl = None
+        self.active_target = None
+        self.applied_steps = 0
+
+
+def build_closed_trade_record(
+    tracker: TslPositionTracker,
+    symbol: str,
+    company: str,
+    exit_price: float,
+    exit_time: str,
+    exit_reason: str,
+    config: UtBotTslConfig,
+) -> dict[str, Any]:
+    """Create a closed trade dict from the current tracker state."""
+    assert tracker.entry_price is not None and tracker.entry_time is not None
+    qty = float(config.qty)
+    fee_rate = config.fee_pct / 100.0
+    pts = (exit_price - tracker.entry_price) if tracker.side == 1 else (tracker.entry_price - exit_price)
+    gross_pnl = pts * qty
+    exit_fee = exit_price * qty * fee_rate
+    total_fees = tracker.entry_fee + exit_fee
+    net_pnl = gross_pnl - total_fees
+    notional = tracker.entry_price * qty + tracker.entry_fee
+    ret_pct = (net_pnl / notional * 100.0) if notional > 0 else 0.0
+
+    return {
+        "symbol": symbol,
+        "company": company,
+        "side": "LONG" if tracker.side == 1 else "SHORT",
+        "status": "CLOSED",
+        "entry_time": tracker.entry_time,
+        "entry_price": round(tracker.entry_price, 2),
+        "exit_time": exit_time,
+        "exit_price": round(exit_price, 2),
+        "exit_reason": exit_reason,
+        "qty": config.qty,
+        "points": round(pts, 2),
+        "trailing_steps": tracker.applied_steps,
+        "initial_sl": round(tracker.initial_sl, 2) if tracker.initial_sl is not None else None,
+        "final_sl": round(tracker.active_sl, 2) if tracker.active_sl is not None else None,
+        "target": round(tracker.active_target, 2) if tracker.active_target is not None else None,
+        "gross_pnl": round(gross_pnl, 2),
+        "fees": round(total_fees, 2),
+        "net_pnl": round(net_pnl, 2),
+        "return_pct": round(ret_pct, 2),
+    }
+
+
+def step_tsl_bar(
+    tracker: TslPositionTracker,
+    symbol: str,
+    company: str,
+    bar_time_str: str,
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    buy_signal: bool,
+    sell_signal: bool,
+    config: UtBotTslConfig,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Execute one confirmed bar against SL/Target, UT Bot reversals, and stepped TSL."""
+    closed_trades: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    qty = float(config.qty)
+    fee_rate = config.fee_pct / 100.0
+
+    # 1. Check active SL / Target placed on previous bar against current bar OHLC.
+    if tracker.side == 1 and tracker.active_sl is not None and tracker.active_target is not None:
+        if low_p <= tracker.active_sl:
+            fill = open_p if open_p < tracker.active_sl else tracker.active_sl
+            reason = f"Trailing SL (+{tracker.applied_steps})" if tracker.applied_steps > 0 else "Initial SL"
+            trade = build_closed_trade_record(tracker, symbol, company, fill, bar_time_str, reason, config)
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "EXIT_TSL" if tracker.applied_steps > 0 else "EXIT_SL",
+                "side": "LONG",
+                "price": round(fill, 2),
+                "details": f"{reason} | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+        elif high_p >= tracker.active_target:
+            fill = open_p if open_p > tracker.active_target else tracker.active_target
+            trade = build_closed_trade_record(tracker, symbol, company, fill, bar_time_str, "Target Hit", config)
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "EXIT_TARGET",
+                "side": "LONG",
+                "price": round(fill, 2),
+                "details": f"Target Hit | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+    elif tracker.side == -1 and tracker.active_sl is not None and tracker.active_target is not None:
+        if high_p >= tracker.active_sl:
+            fill = open_p if open_p > tracker.active_sl else tracker.active_sl
+            reason = f"Trailing SL (+{tracker.applied_steps})" if tracker.applied_steps > 0 else "Initial SL"
+            trade = build_closed_trade_record(tracker, symbol, company, fill, bar_time_str, reason, config)
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "EXIT_TSL" if tracker.applied_steps > 0 else "EXIT_SL",
+                "side": "SHORT",
+                "price": round(fill, 2),
+                "details": f"{reason} | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+        elif low_p <= tracker.active_target:
+            fill = open_p if open_p < tracker.active_target else tracker.active_target
+            trade = build_closed_trade_record(tracker, symbol, company, fill, bar_time_str, "Target Hit", config)
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "EXIT_TARGET",
+                "side": "SHORT",
+                "price": round(fill, 2),
+                "details": f"Target Hit | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+
+    # 2. Check UT Bot reversal / entry signals at bar close.
+    entered_this_bar = False
+    if buy_signal and tracker.side <= 0:
+        if tracker.side == -1:
+            trade = build_closed_trade_record(
+                tracker, symbol, company, close_p, bar_time_str, "UT Bot Reversal (Buy)", config
+            )
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "REVERSAL_EXIT",
+                "side": "SHORT",
+                "price": round(close_p, 2),
+                "details": f"UT Bot Reversal (Buy) | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+        tracker.side = 1
+        tracker.entry_price = close_p
+        tracker.entry_time = bar_time_str
+        tracker.entry_fee = close_p * qty * fee_rate
+        tracker.initial_sl = close_p - config.initial_sl_pts
+        tracker.active_sl = tracker.initial_sl
+        tracker.active_target = close_p + config.target_pts
+        tracker.applied_steps = 0
+        entered_this_bar = True
+        events.append({
+            "time": bar_time_str,
+            "symbol": symbol,
+            "action": "BUY_OPEN",
+            "side": "LONG",
+            "price": round(close_p, 2),
+            "details": f"Qty {config.qty} | SL {tracker.active_sl:.2f} | Target {tracker.active_target:.2f}",
+        })
+    elif sell_signal and tracker.side >= 0:
+        if tracker.side == 1:
+            trade = build_closed_trade_record(
+                tracker, symbol, company, close_p, bar_time_str, "UT Bot Reversal (Sell)", config
+            )
+            closed_trades.append(trade)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "REVERSAL_EXIT",
+                "side": "LONG",
+                "price": round(close_p, 2),
+                "details": f"UT Bot Reversal (Sell) | Net P&L: {trade['net_pnl']:+.2f}",
+            })
+            tracker.reset()
+        tracker.side = -1
+        tracker.entry_price = close_p
+        tracker.entry_time = bar_time_str
+        tracker.entry_fee = close_p * qty * fee_rate
+        tracker.initial_sl = close_p + config.initial_sl_pts
+        tracker.active_sl = tracker.initial_sl
+        tracker.active_target = close_p - config.target_pts
+        tracker.applied_steps = 0
+        entered_this_bar = True
+        events.append({
+            "time": bar_time_str,
+            "symbol": symbol,
+            "action": "SELL_OPEN",
+            "side": "SHORT",
+            "price": round(close_p, 2),
+            "details": f"Qty {config.qty} | SL {tracker.active_sl:.2f} | Target {tracker.active_target:.2f}",
+        })
+
+    # 3. Stepped Trailing SL update for ongoing positions (applies from next bar onward).
+    if not entered_this_bar and tracker.side == 1 and tracker.entry_price is not None:
+        favorable_pts = max(0.0, high_p - tracker.entry_price)
+        steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
+        if steps_earned > tracker.applied_steps:
+            tracker.applied_steps = steps_earned
+            new_sl = (tracker.entry_price - config.initial_sl_pts) + (
+                tracker.applied_steps * config.trail_shift_pts
+            )
+            tracker.active_sl = min(new_sl, close_p - config.tick_size)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "TSL_SHIFT",
+                "side": "LONG",
+                "price": round(tracker.active_sl, 2),
+                "details": f"Step +{tracker.applied_steps} | New SL {tracker.active_sl:.2f}",
+            })
+    elif not entered_this_bar and tracker.side == -1 and tracker.entry_price is not None:
+        favorable_pts = max(0.0, tracker.entry_price - low_p)
+        steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
+        if steps_earned > tracker.applied_steps:
+            tracker.applied_steps = steps_earned
+            new_sl = (tracker.entry_price + config.initial_sl_pts) - (
+                tracker.applied_steps * config.trail_shift_pts
+            )
+            tracker.active_sl = max(new_sl, close_p + config.tick_size)
+            events.append({
+                "time": bar_time_str,
+                "symbol": symbol,
+                "action": "TSL_SHIFT",
+                "side": "SHORT",
+                "price": round(tracker.active_sl, 2),
+                "details": f"Step +{tracker.applied_steps} | New SL {tracker.active_sl:.2f}",
+            })
+
+    return closed_trades, events
+
+
 def simulate_ut_bot_tsl_stock(
     prepared_df: pd.DataFrame,
     symbol: str,
@@ -118,69 +369,14 @@ def simulate_ut_bot_tsl_stock(
             "summary": _empty_stock_summary(symbol, company, config),
         }
 
-    fee_rate = config.fee_pct / 100.0
     qty = float(config.qty)
-
-    side = 0  # 1 = Long, -1 = Short, 0 = Flat
-    entry_price: float | None = None
-    entry_ts: pd.Timestamp | None = None
-    entry_fee = 0.0
-    active_sl: float | None = None
-    initial_sl: float | None = None
-    active_target: float | None = None
-    applied_steps = 0
-
+    tracker = TslPositionTracker()
     realized_pnl_total = 0.0
     trades: list[dict[str, Any]] = []
     equity_curve: list[dict[str, Any]] = []
     buy_signals_count = 0
     sell_signals_count = 0
     last_window_row = None
-
-    def close_position(exit_price: float, exit_ts: pd.Timestamp, exit_reason: str) -> None:
-        nonlocal side, entry_price, entry_ts, entry_fee, active_sl, initial_sl, active_target, applied_steps
-        nonlocal realized_pnl_total
-
-        assert entry_price is not None and entry_ts is not None
-        pts = (exit_price - entry_price) if side == 1 else (entry_price - exit_price)
-        gross_pnl = pts * qty
-        exit_fee = exit_price * qty * fee_rate
-        total_fees = entry_fee + exit_fee
-        net_pnl = gross_pnl - total_fees
-        notional = entry_price * qty + entry_fee
-        ret_pct = (net_pnl / notional * 100.0) if notional > 0 else 0.0
-
-        realized_pnl_total += net_pnl
-        trades.append({
-            "symbol": symbol,
-            "company": company,
-            "side": "LONG" if side == 1 else "SHORT",
-            "status": "CLOSED",
-            "entry_time": _format_ts(entry_ts, is_intraday),
-            "entry_price": round(entry_price, 2),
-            "exit_time": _format_ts(exit_ts, is_intraday),
-            "exit_price": round(exit_price, 2),
-            "exit_reason": exit_reason,
-            "qty": config.qty,
-            "points": round(pts, 2),
-            "trailing_steps": applied_steps,
-            "initial_sl": round(initial_sl, 2) if initial_sl is not None else None,
-            "final_sl": round(active_sl, 2) if active_sl is not None else None,
-            "target": round(active_target, 2) if active_target is not None else None,
-            "gross_pnl": round(gross_pnl, 2),
-            "fees": round(total_fees, 2),
-            "net_pnl": round(net_pnl, 2),
-            "return_pct": round(ret_pct, 2),
-        })
-
-        side = 0
-        entry_price = None
-        entry_ts = None
-        entry_fee = 0.0
-        active_sl = None
-        initial_sl = None
-        active_target = None
-        applied_steps = 0
 
     for row in prepared_df.itertuples(index=False):
         if start_ts is not None:
@@ -202,111 +398,72 @@ def simulate_ut_bot_tsl_stock(
         if row.sell_signal:
             sell_signals_count += 1
 
-        # 1. Check active SL / Target placed on previous bar against current bar OHLC.
-        if side == 1 and active_sl is not None and active_target is not None:
-            if row.low <= active_sl:
-                fill = float(row.open) if row.open < active_sl else float(active_sl)
-                reason = f"Trailing SL (+{applied_steps})" if applied_steps > 0 else "Initial SL"
-                close_position(fill, row.timestamp, reason)
-            elif row.high >= active_target:
-                fill = float(row.open) if row.open > active_target else float(active_target)
-                close_position(fill, row.timestamp, "Target Hit")
-        elif side == -1 and active_sl is not None and active_target is not None:
-            if row.high >= active_sl:
-                fill = float(row.open) if row.open > active_sl else float(active_sl)
-                reason = f"Trailing SL (+{applied_steps})" if applied_steps > 0 else "Initial SL"
-                close_position(fill, row.timestamp, reason)
-            elif row.low <= active_target:
-                fill = float(row.open) if row.open < active_target else float(active_target)
-                close_position(fill, row.timestamp, "Target Hit")
-
-        # 2. Check UT Bot reversal / entry signals at bar close.
-        entered_this_bar = False
-        if row.buy_signal and side <= 0:
-            if side == -1:
-                close_position(float(row.close), row.timestamp, "UT Bot Reversal (Buy)")
-            side = 1
-            entry_price = float(row.close)
-            entry_ts = row.timestamp
-            entry_fee = entry_price * qty * fee_rate
-            initial_sl = entry_price - config.initial_sl_pts
-            active_sl = initial_sl
-            active_target = entry_price + config.target_pts
-            applied_steps = 0
-            entered_this_bar = True
-        elif row.sell_signal and side >= 0:
-            if side == 1:
-                close_position(float(row.close), row.timestamp, "UT Bot Reversal (Sell)")
-            side = -1
-            entry_price = float(row.close)
-            entry_ts = row.timestamp
-            entry_fee = entry_price * qty * fee_rate
-            initial_sl = entry_price + config.initial_sl_pts
-            active_sl = initial_sl
-            active_target = entry_price - config.target_pts
-            applied_steps = 0
-            entered_this_bar = True
-
-        # 3. Stepped Trailing SL update for ongoing positions (applies from next bar onward).
-        if not entered_this_bar and side == 1 and entry_price is not None:
-            favorable_pts = max(0.0, float(row.high) - entry_price)
-            steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
-            if steps_earned > applied_steps:
-                applied_steps = steps_earned
-                new_sl = (entry_price - config.initial_sl_pts) + (applied_steps * config.trail_shift_pts)
-                active_sl = min(new_sl, float(row.close) - config.tick_size)
-        elif not entered_this_bar and side == -1 and entry_price is not None:
-            favorable_pts = max(0.0, entry_price - float(row.low))
-            steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
-            if steps_earned > applied_steps:
-                applied_steps = steps_earned
-                new_sl = (entry_price + config.initial_sl_pts) - (applied_steps * config.trail_shift_pts)
-                active_sl = max(new_sl, float(row.close) + config.tick_size)
+        bar_str = _format_ts(row.timestamp, is_intraday)
+        closed, _events = step_tsl_bar(
+            tracker=tracker,
+            symbol=symbol,
+            company=company,
+            bar_time_str=bar_str,
+            open_p=float(row.open),
+            high_p=float(row.high),
+            low_p=float(row.low),
+            close_p=float(row.close),
+            buy_signal=bool(row.buy_signal),
+            sell_signal=bool(row.sell_signal),
+            config=config,
+        )
+        for tr in closed:
+            realized_pnl_total += float(tr["net_pnl"])
+            trades.append(tr)
 
         open_unrealized = 0.0
-        if side != 0 and entry_price is not None:
-            pts_open = (float(row.close) - entry_price) if side == 1 else (entry_price - float(row.close))
-            open_unrealized = pts_open * qty - entry_fee
+        if tracker.side != 0 and tracker.entry_price is not None:
+            pts_open = (
+                (float(row.close) - tracker.entry_price)
+                if tracker.side == 1
+                else (tracker.entry_price - float(row.close))
+            )
+            open_unrealized = pts_open * qty - tracker.entry_fee
 
         total_equity = config.initial_capital + realized_pnl_total + open_unrealized
         equity_curve.append({
-            "date": _format_ts(row.timestamp, is_intraday),
+            "date": bar_str,
             "total_equity": round(total_equity, 2),
             "net_pnl": round(total_equity - config.initial_capital, 2),
             "return_pct": round((total_equity / config.initial_capital - 1.0) * 100.0, 2)
             if config.initial_capital > 0
             else 0.0,
-            "open_positions": 1 if side != 0 else 0,
+            "open_positions": 1 if tracker.side != 0 else 0,
         })
 
     # Mark open position at final bar.
     unrealized_pnl = 0.0
-    if side != 0 and entry_price is not None and entry_ts is not None and last_window_row is not None:
+    if tracker.side != 0 and tracker.entry_price is not None and tracker.entry_time is not None and last_window_row is not None:
         mark = float(last_window_row.close)
-        pts = (mark - entry_price) if side == 1 else (entry_price - mark)
+        pts = (mark - tracker.entry_price) if tracker.side == 1 else (tracker.entry_price - mark)
         gross_pnl = pts * qty
-        net_pnl = gross_pnl - entry_fee
-        notional = entry_price * qty + entry_fee
+        net_pnl = gross_pnl - tracker.entry_fee
+        notional = tracker.entry_price * qty + tracker.entry_fee
         ret_pct = (net_pnl / notional * 100.0) if notional > 0 else 0.0
         unrealized_pnl = net_pnl
         trades.append({
             "symbol": symbol,
             "company": company,
-            "side": "LONG" if side == 1 else "SHORT",
+            "side": "LONG" if tracker.side == 1 else "SHORT",
             "status": "OPEN (MTM)",
-            "entry_time": _format_ts(entry_ts, is_intraday),
-            "entry_price": round(entry_price, 2),
+            "entry_time": tracker.entry_time,
+            "entry_price": round(tracker.entry_price, 2),
             "exit_time": _format_ts(last_window_row.timestamp, is_intraday),
             "exit_price": round(mark, 2),
             "exit_reason": "Open at end of window",
             "qty": config.qty,
             "points": round(pts, 2),
-            "trailing_steps": applied_steps,
-            "initial_sl": round(initial_sl, 2) if initial_sl is not None else None,
-            "final_sl": round(active_sl, 2) if active_sl is not None else None,
-            "target": round(active_target, 2) if active_target is not None else None,
+            "trailing_steps": tracker.applied_steps,
+            "initial_sl": round(tracker.initial_sl, 2) if tracker.initial_sl is not None else None,
+            "final_sl": round(tracker.active_sl, 2) if tracker.active_sl is not None else None,
+            "target": round(tracker.active_target, 2) if tracker.active_target is not None else None,
             "gross_pnl": round(gross_pnl, 2),
-            "fees": round(entry_fee, 2),
+            "fees": round(tracker.entry_fee, 2),
             "net_pnl": round(net_pnl, 2),
             "return_pct": round(ret_pct, 2),
         })
@@ -332,11 +489,11 @@ def simulate_ut_bot_tsl_stock(
             "last_close": round(float(last_window_row.close), 2),
             "ut_stop": round(float(last_window_row.ut_stop), 2),
             "latest_signal": latest_sig,
-            "position": "LONG" if side == 1 else ("SHORT" if side == -1 else "FLAT"),
-            "entry_price": round(entry_price, 2) if entry_price is not None else None,
-            "active_sl": round(active_sl, 2) if active_sl is not None else None,
-            "active_target": round(active_target, 2) if active_target is not None else None,
-            "trailing_steps": applied_steps if side != 0 else 0,
+            "position": "LONG" if tracker.side == 1 else ("SHORT" if tracker.side == -1 else "FLAT"),
+            "entry_price": round(tracker.entry_price, 2) if tracker.entry_price is not None else None,
+            "active_sl": round(tracker.active_sl, 2) if tracker.active_sl is not None else None,
+            "active_target": round(tracker.active_target, 2) if tracker.active_target is not None else None,
+            "trailing_steps": tracker.applied_steps if tracker.side != 0 else 0,
             "unrealized_pnl": round(unrealized_pnl, 2),
         }
 

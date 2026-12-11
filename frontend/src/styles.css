@@ -3031,6 +3031,13 @@ a:focus-visible {
   grid-column: span 2;
 }
 
+.paper-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
 @media (max-width: 900px) {
   .funnel-strip {
     grid-template-columns: repeat(2, minmax(100px, 1fr));

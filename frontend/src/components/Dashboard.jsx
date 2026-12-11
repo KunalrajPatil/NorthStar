@@ -124,8 +124,10 @@ export function Dashboard({
               {id === "backtest" && backtestTradeCount !== null && (
                 <span className="nav-badge tabular">{backtestTradeCount}</span>
               )}
-              {id === "ut-tsl" && tslState?.autoRefresh && (
-                <span className="nav-badge">LIVE</span>
+              {id === "ut-tsl" && tslState?.paper?.enabled ? (
+                <span className="nav-badge">PAPER</span>
+              ) : (
+                id === "ut-tsl" && tslState?.autoRefresh && <span className="nav-badge">LIVE</span>
               )}
             </button>
           ))}

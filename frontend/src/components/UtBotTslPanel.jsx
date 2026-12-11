@@ -4,11 +4,14 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Clock,
   Download,
   Filter,
   Pause,
   Play,
+  Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   TrendingDown,
@@ -99,6 +102,22 @@ function formatSignedINR(value) {
 function csvEscape(value) {
   const str = String(value ?? "");
   return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+}
+
+function exportRowsAsCsv(rows, filename) {
+  if (!rows.length) return;
+  const headers = Object.keys(rows[0]);
+  const csvLines = [
+    headers.join(","),
+    ...rows.map((row) => headers.map((h) => csvEscape(row[h])).join(",")),
+  ];
+  const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 function SortButton({ label, columnKey, sortConfig, onSort, alignRight = false }) {
@@ -246,11 +265,14 @@ function TslEquityChart({ equityCurve, initialCapital }) {
 }
 
 export function UtBotTslPanel({ tslState, onTslUpdate }) {
-  const { params, result, autoRefresh } = tslState;
+  const { mode = "backtest", params, result, paper, autoRefresh } = tslState;
   const [loading, setLoading] = useState(false);
+  const [paperBusy, setPaperBusy] = useState(false);
   const [error, setError] = useState("");
   const [countdown, setCountdown] = useState(60);
+  const [paperCountdown, setPaperCountdown] = useState(20);
   const [resultView, setResultView] = useState("trades");
+  const [paperLedgerView, setPaperLedgerView] = useState("trades");
   const [sideFilter, setSideFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [tradeSort, setTradeSort] = useState({ key: "entry_time", direction: "desc" });
@@ -269,6 +291,22 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
       params: { ...prev.params, ...preset.patch },
     }));
   }
+
+  const fetchPaperSnapshot = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper`);
+      if (response.ok) {
+        const data = await response.json();
+        onTslUpdate((prev) => ({ ...prev, paper: data }));
+      }
+    } catch {
+      // Ignore silent status check errors on mount.
+    }
+  }, [onTslUpdate]);
+
+  useEffect(() => {
+    fetchPaperSnapshot();
+  }, [fetchPaperSnapshot]);
 
   const runStrategy = useCallback(async () => {
     if (!params.symbols.trim()) {
@@ -314,8 +352,127 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     }
   }, [params, onTslUpdate]);
 
+  const tickPaper = useCallback(
+    async (replay = false) => {
+      setPaperBusy(true);
+      setError("");
+      try {
+        const response = await fetch(
+          `${API_ROOT}/api/strategy/ut-bot-tsl/paper/tick?replay=${replay ? "true" : "false"}`,
+          { method: "POST" }
+        );
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.detail || "Paper trading sync failed.");
+        }
+        onTslUpdate((prev) => ({ ...prev, paper: data }));
+        setPaperCountdown(20);
+      } catch (err) {
+        setError(err.message || "Could not sync live paper trades.");
+      } finally {
+        setPaperBusy(false);
+      }
+    },
+    [onTslUpdate]
+  );
+
+  async function startPaperTrading() {
+    if (!params.symbols.trim()) {
+      setError("Enter at least one NSE stock symbol (e.g. BEML) before starting paper trading.");
+      return;
+    }
+    setPaperBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbols: params.symbols.trim(),
+          timeframe: params.timeframe,
+          key_value: params.keyValue,
+          atr_period: params.atrPeriod,
+          target_pts: params.targetPts,
+          initial_sl_pts: params.initialSlPts,
+          trail_step_pts: params.trailStepPts,
+          trail_shift_pts: params.trailShiftPts,
+          qty: params.qty,
+          initial_capital: params.initialCapital,
+          fee_pct: params.feePct,
+          market_hours_only: params.marketHoursOnly,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(
+          Array.isArray(data.detail) ? "Check strategy settings and try again." : data.detail || "Start failed."
+        );
+      }
+      onTslUpdate((prev) => ({ ...prev, mode: "paper", paper: data }));
+      setPaperCountdown(20);
+    } catch (err) {
+      setError(err.message || "Could not start paper trading.");
+    } finally {
+      setPaperBusy(false);
+    }
+  }
+
+  async function stopPaperTrading() {
+    setPaperBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper/stop`, { method: "POST" });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not pause paper trading.");
+      onTslUpdate((prev) => ({ ...prev, paper: data }));
+    } catch (err) {
+      setError(err.message || "Could not pause paper trading.");
+    } finally {
+      setPaperBusy(false);
+    }
+  }
+
+  async function resetPaperAccount() {
+    setPaperBusy(true);
+    setError("");
+    try {
+      const response = await fetch(
+        `${API_ROOT}/api/strategy/ut-bot-tsl/paper/reset?initial_capital=${encodeURIComponent(
+          params.initialCapital
+        )}`,
+        { method: "POST" }
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not reset paper account.");
+      onTslUpdate((prev) => ({ ...prev, paper: data }));
+    } catch (err) {
+      setError(err.message || "Could not reset paper account.");
+    } finally {
+      setPaperBusy(false);
+    }
+  }
+
+  async function manualClosePaperPosition(symbol) {
+    setPaperBusy(true);
+    setError("");
+    try {
+      const response = await fetch(
+        `${API_ROOT}/api/strategy/ut-bot-tsl/paper/close?symbol=${encodeURIComponent(symbol)}`,
+        { method: "POST" }
+      );
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || `Could not square off ${symbol}.`);
+      onTslUpdate((prev) => ({ ...prev, paper: data }));
+    } catch (err) {
+      setError(err.message || "Could not close paper position.");
+    } finally {
+      setPaperBusy(false);
+    }
+  }
+
+  // Backtest 60s auto-refresh loop
   useEffect(() => {
-    if (!autoRefresh) return undefined;
+    if (!autoRefresh || mode !== "backtest") return undefined;
     const timer = setInterval(() => {
       setCountdown((prev) => {
         if (prev <= 1) {
@@ -326,7 +483,22 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [autoRefresh, runStrategy]);
+  }, [autoRefresh, mode, runStrategy]);
+
+  // Live Paper Trading 20s poll loop while enabled
+  useEffect(() => {
+    if (!paper?.enabled) return undefined;
+    const timer = setInterval(() => {
+      setPaperCountdown((prev) => {
+        if (prev <= 1) {
+          tickPaper(false);
+          return 20;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [paper?.enabled, tickPaper]);
 
   const trades = useMemo(() => result?.trades || [], [result]);
   const stocks = useMemo(() => result?.stocks || [], [result]);
@@ -367,22 +539,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     });
   }
 
-  function exportCsv() {
-    const rows = resultView === "trades" ? filteredTrades : stocks;
-    if (!rows.length) return;
-    const headers = Object.keys(rows[0]);
-    const csvLines = [
-      headers.join(","),
-      ...rows.map((row) => headers.map((h) => csvEscape(row[h])).join(",")),
-    ];
-    const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `ut_bot_tsl_${resultView}_${result?.timeframe || params.timeframe}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-  }
+  const paperSummary = paper?.summary || null;
+  const paperOpenPositions = paper?.open_positions || [];
+  const paperQuotes = paper?.latest_quotes || [];
+  const paperTrades = paper?.trades || [];
+  const paperOrderLog = paper?.order_log || [];
 
   return (
     <div className="signals-page">
@@ -397,9 +558,28 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
               pts gained).
             </p>
           </div>
-          <span className={`provider-badge ${autoRefresh ? "live-running" : ""}`}>
-            <span className="live-dot" /> {params.timeframe} · {autoRefresh ? "LIVE POLLING" : "UPSTOX V3"}
+          <span className={`provider-badge ${paper?.enabled || autoRefresh ? "live-running" : ""}`}>
+            <span className="live-dot" />
+            {paper?.enabled ? `PAPER LIVE · ${paper.timeframe}` : `${params.timeframe} · UPSTOX V3`}
           </span>
+        </div>
+
+        <div className="preset-row">
+          <span className="preset-label">MODE</span>
+          <button
+            type="button"
+            className={`preset-chip ${mode === "backtest" ? "active" : ""}`}
+            onClick={() => onTslUpdate((prev) => ({ ...prev, mode: "backtest" }))}
+          >
+            Backtest &amp; Signals
+          </button>
+          <button
+            type="button"
+            className={`preset-chip ${mode === "paper" ? "active" : ""}`}
+            onClick={() => onTslUpdate((prev) => ({ ...prev, mode: "paper" }))}
+          >
+            Live Paper Trading {paper?.enabled ? "●" : ""}
+          </button>
         </div>
 
         <div className="preset-row">
@@ -419,7 +599,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            runStrategy();
+            if (mode === "paper") {
+              startPaperTrading();
+            } else {
+              runStrategy();
+            }
           }}
         >
           <div className="live-strategy-grid">
@@ -458,19 +642,32 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
               </div>
             </div>
 
-            <label className="signal-input">
-              <span>Lookback History</span>
-              <div>
-                <input
-                  type="number"
-                  min={1}
-                  max={params.timeframe === "1D" ? 730 : 90}
-                  value={params.lookbackDays}
-                  onChange={(e) => updateParam("lookbackDays", Number(e.target.value) || 10)}
-                />
-                <small>days</small>
+            {mode === "backtest" ? (
+              <label className="signal-input">
+                <span>Lookback History</span>
+                <div>
+                  <input
+                    type="number"
+                    min={1}
+                    max={params.timeframe === "1D" ? 730 : 90}
+                    value={params.lookbackDays}
+                    onChange={(e) => updateParam("lookbackDays", Number(e.target.value) || 10)}
+                  />
+                  <small>days</small>
+                </div>
+              </label>
+            ) : (
+              <div className="signal-input">
+                <span>Market Session Filter</span>
+                <button
+                  type="button"
+                  className={`heikin-toggle ${params.marketHoursOnly ? "active" : ""}`}
+                  onClick={() => updateParam("marketHoursOnly", !params.marketHoursOnly)}
+                >
+                  {params.marketHoursOnly ? "NSE Hours Only (09:15–15:30)" : "24x7 / Any Time (Test)"}
+                </button>
               </div>
-            </label>
+            )}
 
             <label className="signal-input">
               <span>UT Key Value (Sensitivity)</span>
@@ -587,44 +784,459 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             </label>
           </div>
 
-          <div className="live-actions-row">
-            <button type="submit" className="generate-button" disabled={loading}>
-              {loading ? <span className="spinner" /> : <RefreshCw size={15} />}
-              {loading ? "Running strategy…" : "Run Strategy"}
-            </button>
+          {mode === "backtest" ? (
+            <div className="live-actions-row">
+              <button type="submit" className="generate-button" disabled={loading}>
+                {loading ? <span className="spinner" /> : <RefreshCw size={15} />}
+                {loading ? "Running strategy…" : "Run Strategy"}
+              </button>
 
-            <button
-              type="button"
-              className={`generate-button ${autoRefresh ? "stop-btn" : ""}`}
-              onClick={() => {
-                if (!autoRefresh) runStrategy();
-                onTslUpdate((prev) => ({ ...prev, autoRefresh: !prev.autoRefresh }));
-              }}
-            >
-              {autoRefresh ? <Pause size={15} /> : <Play size={15} />}
-              {autoRefresh ? "Stop Auto-Refresh" : "Auto-Refresh (60s)"}
-            </button>
+              <button
+                type="button"
+                className={`generate-button ${autoRefresh ? "stop-btn" : ""}`}
+                onClick={() => {
+                  if (!autoRefresh) runStrategy();
+                  onTslUpdate((prev) => ({ ...prev, autoRefresh: !prev.autoRefresh }));
+                }}
+              >
+                {autoRefresh ? <Pause size={15} /> : <Play size={15} />}
+                {autoRefresh ? "Stop Auto-Refresh" : "Auto-Refresh (60s)"}
+              </button>
 
-            <span className="scan-time">
-              Rule: Initial SL {params.initialSlPts} pts · Target {params.targetPts} pts · Shift SL{" "}
-              {params.trailShiftPts} pt every +{params.trailStepPts} pts
-            </span>
+              <span className="scan-time">
+                Rule: SL {params.initialSlPts} pts · Target {params.targetPts} pts · Shift SL{" "}
+                {params.trailShiftPts} pt every +{params.trailStepPts} pts
+              </span>
 
-            {autoRefresh && (
-              <div className="countdown-track-wrap">
-                <span>Next refresh in {countdown}s</span>
-                <div className="countdown-track">
-                  <div className="countdown-fill" style={{ width: `${(countdown / 60) * 100}%` }} />
+              {autoRefresh && (
+                <div className="countdown-track-wrap">
+                  <span>Next refresh in {countdown}s</span>
+                  <div className="countdown-track">
+                    <div className="countdown-fill" style={{ width: `${(countdown / 60) * 100}%` }} />
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </div>
+          ) : (
+            <div className="live-actions-row">
+              <button type="submit" className="generate-button" disabled={paperBusy}>
+                {paperBusy ? <span className="spinner" /> : <Radio size={15} />}
+                {paper?.enabled ? "Update & Keep Paper Live" : "Start Paper Trading"}
+              </button>
+
+              {paper?.enabled && (
+                <button
+                  type="button"
+                  className="generate-button stop-btn"
+                  disabled={paperBusy}
+                  onClick={stopPaperTrading}
+                >
+                  <Pause size={15} /> Pause Paper Bot
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="outline-button"
+                disabled={paperBusy}
+                onClick={() => tickPaper(false)}
+              >
+                <RefreshCw size={14} className={paperBusy ? "spin" : ""} /> Sync Now
+              </button>
+
+              <button
+                type="button"
+                className="outline-button"
+                disabled={paperBusy}
+                onClick={() => tickPaper(true)}
+                title="Replay the latest trading day's confirmed bars into your paper wallet for testing"
+              >
+                <Play size={14} /> Replay Today (Test)
+              </button>
+
+              <button
+                type="button"
+                className="outline-button"
+                disabled={paperBusy}
+                onClick={resetPaperAccount}
+              >
+                <RotateCcw size={14} /> Reset Wallet
+              </button>
+
+              {paper?.enabled && (
+                <div className="countdown-track-wrap">
+                  <span>Live paper poll in {paperCountdown}s</span>
+                  <div className="countdown-track">
+                    <div className="countdown-fill" style={{ width: `${(paperCountdown / 20) * 100}%` }} />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </form>
 
         {error && <div className="signals-error">{error}</div>}
+        {mode === "paper" && paper?.last_error && <div className="signals-error">{paper.last_error}</div>}
       </section>
 
-      {summary && (
+      {mode === "paper" && paper && (
+        <>
+          <section className="signals-results-card funnel-card">
+            <div className="paper-status-bar">
+              <span className={`crossover-pill ${paper.market_open ? "bullish" : ""}`}>
+                <Clock size={12} /> {paper.market_status}
+              </span>
+              <span className="scan-time">
+                Bot: <strong>{paper.enabled ? "ARMED & LIVE" : "PAUSED"}</strong> · TF:{" "}
+                <strong>{paper.timeframe}</strong> · Symbols:{" "}
+                <strong>{(paper.symbols || []).join(", ")}</strong>
+              </span>
+              {paper.last_tick_at && (
+                <span className="scan-time" style={{ marginLeft: "auto" }}>
+                  Last sync: {paper.last_tick_at}
+                </span>
+              )}
+            </div>
+          </section>
+
+          {paperSummary && (
+            <div className="signals-summary">
+              <div className={`signal-stat pnl-highlight ${paperSummary.overall_net_pnl >= 0 ? "pos" : "neg"}`}>
+                <span
+                  className={`signal-stat-icon ${
+                    paperSummary.overall_net_pnl >= 0 ? "bullish-icon" : "bearish-icon"
+                  }`}
+                >
+                  {paperSummary.overall_net_pnl >= 0 ? <TrendingUp size={17} /> : <TrendingDown size={17} />}
+                </span>
+                <div>
+                  <span>Paper Net P&amp;L</span>
+                  <strong className={paperSummary.overall_net_pnl >= 0 ? "pnl-text-pos" : "pnl-text-neg"}>
+                    {formatSignedINR(paperSummary.overall_net_pnl)} (
+                    {paperSummary.overall_return_pct >= 0 ? "+" : ""}
+                    {paperSummary.overall_return_pct}%)
+                  </strong>
+                  <small className="stat-sub">
+                    {formatINR(paperSummary.initial_capital)} → {formatINR(paperSummary.final_equity)}
+                  </small>
+                </div>
+              </div>
+
+              <div className="signal-stat">
+                <span className="signal-stat-icon">
+                  <Wallet size={17} />
+                </span>
+                <div>
+                  <span>Realized / Live MTM</span>
+                  <strong>{formatSignedINR(paperSummary.realized_pnl)}</strong>
+                  <small className="stat-sub">
+                    Open MTM: {formatSignedINR(paperSummary.unrealized_pnl)} · Fees:{" "}
+                    {formatINR(paperSummary.total_fees)}
+                  </small>
+                </div>
+              </div>
+
+              <div className="signal-stat">
+                <span className="signal-stat-icon bullish-icon">
+                  <Activity size={17} />
+                </span>
+                <div>
+                  <span>Paper Trades &amp; Win Rate</span>
+                  <strong>
+                    {paperSummary.closed_trades} closed ({paperSummary.win_rate_pct}%)
+                  </strong>
+                  <small className="stat-sub">
+                    {paperSummary.winning_trades}W / {paperSummary.losing_trades}L · PF:{" "}
+                    {paperSummary.profit_factor} · {paperSummary.total_points >= 0 ? "+" : ""}
+                    {paperSummary.total_points} pts
+                  </small>
+                </div>
+              </div>
+
+              <div className="signal-stat">
+                <span className="signal-stat-icon">
+                  <ShieldCheck size={17} />
+                </span>
+                <div>
+                  <span>Active Paper Positions</span>
+                  <strong>{paperSummary.open_positions_count} open</strong>
+                  <small className="stat-sub">
+                    Qty: {paper.config?.qty} · Tgt {paper.config?.target_pts} / SL{" "}
+                    {paper.config?.initial_sl_pts}
+                  </small>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {paperOpenPositions.length > 0 && (
+            <section className="signals-results-card">
+              <div className="results-heading">
+                <div>
+                  <span className="card-overline">LIVE PAPER POSITIONS</span>
+                  <h2>Open Positions &amp; Active Trailing SL</h2>
+                </div>
+              </div>
+              <div className="signals-table-wrap" style={{ marginTop: 12 }}>
+                <table className="signals-table">
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Side</th>
+                      <th>Entry Time</th>
+                      <th className="numeric-cell">Entry</th>
+                      <th className="numeric-cell">LTP</th>
+                      <th className="numeric-cell">Active SL</th>
+                      <th className="numeric-cell">Target</th>
+                      <th className="numeric-cell">TSL Steps</th>
+                      <th className="numeric-cell">Unrealized P&amp;L</th>
+                      <th className="numeric-cell">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paperOpenPositions.map((pos) => (
+                      <tr key={pos.symbol}>
+                        <td>
+                          <span className="ticker-label">{pos.symbol}</span>
+                        </td>
+                        <td>
+                          <span className={`crossover-pill ${pos.side === "LONG" ? "bullish" : "bearish"}`}>
+                            {pos.side}
+                          </span>
+                        </td>
+                        <td className="date-label">{pos.entry_time}</td>
+                        <td className="numeric-cell price-label">{formatINR(pos.entry_price)}</td>
+                        <td className="numeric-cell price-label">{formatINR(pos.ltp)}</td>
+                        <td className="numeric-cell">{formatINR(pos.active_sl)}</td>
+                        <td className="numeric-cell">{formatINR(pos.active_target)}</td>
+                        <td className="numeric-cell">{pos.trailing_steps}</td>
+                        <td className="numeric-cell">
+                          <span className={`spread-badge ${pos.unrealized_pnl >= 0 ? "pos" : "neg"}`}>
+                            {formatSignedINR(pos.unrealized_pnl)} ({pos.points >= 0 ? "+" : ""}
+                            {pos.points} pts)
+                          </span>
+                        </td>
+                        <td className="numeric-cell">
+                          <button
+                            type="button"
+                            className="export-button"
+                            style={{ height: 28, padding: "0 10px" }}
+                            disabled={paperBusy}
+                            onClick={() => manualClosePaperPosition(pos.symbol)}
+                          >
+                            Square Off
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {paperQuotes.length > 0 && (
+            <section className="signals-results-card">
+              <div className="results-heading">
+                <div>
+                  <span className="card-overline">WATCHLIST MONITOR</span>
+                  <h2>Latest Candle &amp; UT Stop</h2>
+                </div>
+              </div>
+              <div className="signals-table-wrap" style={{ marginTop: 12 }}>
+                <table className="signals-table">
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Last Bar</th>
+                      <th className="numeric-cell">Last Close</th>
+                      <th className="numeric-cell">UT Trailing Stop</th>
+                      <th>Latest Bar Signal</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paperQuotes.map((q) => (
+                      <tr key={q.symbol}>
+                        <td>
+                          <span className="ticker-label">{q.symbol}</span>
+                        </td>
+                        <td className="date-label">{q.last_time}</td>
+                        <td className="numeric-cell price-label">{formatINR(q.last_close)}</td>
+                        <td className="numeric-cell">{formatINR(q.ut_stop)}</td>
+                        <td>
+                          <span
+                            className={
+                              q.latest_signal === "BUY"
+                                ? "crossover-pill bullish"
+                                : q.latest_signal === "SELL"
+                                ? "crossover-pill bearish"
+                                : "neutral-pill"
+                            }
+                          >
+                            {q.latest_signal}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          <section className="signals-results-card">
+            <div className="results-heading">
+              <div>
+                <span className="card-overline">PAPER TRADING RECORD</span>
+                <h2>{paperLedgerView === "trades" ? "Closed Paper Trades" : "Order & TSL Audit Log"}</h2>
+              </div>
+              <div className="results-heading-meta">
+                <div className="segmented-filter">
+                  <button
+                    type="button"
+                    className={`filter-pill ${paperLedgerView === "trades" ? "active" : ""}`}
+                    onClick={() => setPaperLedgerView("trades")}
+                  >
+                    Trades <span className="filter-count">{paperTrades.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`filter-pill ${paperLedgerView === "orders" ? "active" : ""}`}
+                    onClick={() => setPaperLedgerView("orders")}
+                  >
+                    Order Log <span className="filter-count">{paperOrderLog.length}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="export-button"
+                  onClick={() =>
+                    exportRowsAsCsv(
+                      paperLedgerView === "trades" ? paperTrades : paperOrderLog,
+                      `ut_bot_paper_${paperLedgerView}.csv`
+                    )
+                  }
+                  disabled={paperLedgerView === "trades" ? paperTrades.length === 0 : paperOrderLog.length === 0}
+                >
+                  <Download size={14} /> Export CSV
+                </button>
+              </div>
+            </div>
+
+            {paperLedgerView === "trades" ? (
+              paperTrades.length === 0 ? (
+                <div className="empty-state">
+                  <p>
+                    No closed paper trades yet. When live UT Bot BUY/SELL signals fire during the NSE market
+                    session, paper orders execute automatically here.
+                  </p>
+                </div>
+              ) : (
+                <div className="signals-table-wrap" style={{ marginTop: 12 }}>
+                  <table className="signals-table">
+                    <thead>
+                      <tr>
+                        <th>Symbol</th>
+                        <th>Side</th>
+                        <th>Entry Time</th>
+                        <th className="numeric-cell">Entry</th>
+                        <th>Exit Time</th>
+                        <th className="numeric-cell">Exit</th>
+                        <th>Exit Reason</th>
+                        <th className="numeric-cell">Points</th>
+                        <th className="numeric-cell">TSL Steps</th>
+                        <th className="numeric-cell">Net P&amp;L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paperTrades.map((t, idx) => (
+                        <tr key={`${t.symbol}-${t.entry_time}-${idx}`}>
+                          <td>
+                            <span className="ticker-label">{t.symbol}</span>
+                          </td>
+                          <td>
+                            <span className={`crossover-pill ${t.side === "LONG" ? "bullish" : "bearish"}`}>
+                              {t.side}
+                            </span>
+                          </td>
+                          <td className="date-label">{t.entry_time}</td>
+                          <td className="numeric-cell price-label">{formatINR(t.entry_price)}</td>
+                          <td className="date-label">{t.exit_time}</td>
+                          <td className="numeric-cell price-label">{formatINR(t.exit_price)}</td>
+                          <td>{t.exit_reason}</td>
+                          <td className="numeric-cell">
+                            <span className={`spread-badge ${t.points >= 0 ? "pos" : "neg"}`}>
+                              {t.points >= 0 ? "+" : ""}
+                              {t.points}
+                            </span>
+                          </td>
+                          <td className="numeric-cell">{t.trailing_steps}</td>
+                          <td className="numeric-cell">
+                            <span className={`spread-badge ${t.net_pnl >= 0 ? "pos" : "neg"}`}>
+                              {formatSignedINR(t.net_pnl)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : paperOrderLog.length === 0 ? (
+              <div className="empty-state">
+                <p>No paper order events recorded yet.</p>
+              </div>
+            ) : (
+              <div className="signals-table-wrap" style={{ marginTop: 12 }}>
+                <table className="signals-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Symbol</th>
+                      <th>Event</th>
+                      <th>Side</th>
+                      <th className="numeric-cell">Price</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {paperOrderLog.map((ev, idx) => (
+                      <tr key={`${ev.time}-${ev.symbol}-${idx}`}>
+                        <td className="date-label">{ev.time}</td>
+                        <td>
+                          <span className="ticker-label">{ev.symbol}</span>
+                        </td>
+                        <td>
+                          <span className="neutral-pill">{ev.action}</span>
+                        </td>
+                        <td>
+                          <span
+                            className={
+                              ev.side === "LONG"
+                                ? "crossover-pill bullish"
+                                : ev.side === "SHORT"
+                                ? "crossover-pill bearish"
+                                : "neutral-pill"
+                            }
+                          >
+                            {ev.side}
+                          </span>
+                        </td>
+                        <td className="numeric-cell price-label">
+                          {ev.price != null ? formatINR(ev.price) : "—"}
+                        </td>
+                        <td>{ev.details}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {mode === "backtest" && summary && (
         <>
           <div className="signals-summary">
             <div className={`signal-stat pnl-highlight ${summary.overall_net_pnl >= 0 ? "pos" : "neg"}`}>
@@ -843,7 +1455,12 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
                 <button
                   type="button"
                   className="export-button"
-                  onClick={exportCsv}
+                  onClick={() =>
+                    exportRowsAsCsv(
+                      resultView === "trades" ? filteredTrades : stocks,
+                      `ut_bot_tsl_${resultView}_${result?.timeframe || params.timeframe}.csv`
+                    )
+                  }
                   disabled={resultView === "trades" ? filteredTrades.length === 0 : stocks.length === 0}
                 >
                   <Download size={14} /> Export CSV
@@ -854,7 +1471,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             {resultView === "trades" ? (
               filteredTrades.length === 0 ? (
                 <div className="empty-state">
-                  <p>No trades triggered in this lookback window. Try adjusting UT Key Value, ATR Period, or Lookback Days.</p>
+                  <p>
+                    No trades triggered in this lookback window. Try adjusting UT Key Value, ATR Period, or
+                    Lookback Days.
+                  </p>
                 </div>
               ) : (
                 <div className="signals-table-wrap">

@@ -1,9 +1,11 @@
 """Local FastAPI backend for the Upstox scanner dashboard."""
 
+from contextlib import asynccontextmanager
 import gzip
 import io
 import json
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,12 +28,16 @@ from app.sleeping_stock_strategy import (
     run_sleeping_backtest_pipeline,
 )
 from app.ut_bot_strategy import evaluate_ut_bot_strategy
+from app.ut_bot_tsl_paper import UtBotPaperEngine
 from app.ut_bot_tsl_strategy import UtBotTslConfig, evaluate_ut_bot_tsl_portfolio
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
 SESSION_FILE = APP_DIR / ".data" / "upstox_session.json"
 DAILY_CACHE_DIR = APP_DIR / ".data" / "daily_cache"
+PAPER_STATE_FILE = APP_DIR / ".data" / "paper_trading_ut_tsl.json"
+PAPER_ENGINE = UtBotPaperEngine(PAPER_STATE_FILE)
+PAPER_STOP_EVENT = threading.Event()
 TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
 PROFILE_URL = "https://api.upstox.com/v2/user/profile"
 NIFTY100_CSV_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv"
@@ -42,7 +48,31 @@ REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback"
 INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None}
 HIST_MINUTE_CACHE: dict[tuple[str, int, str], list[list[Any]]] = {}
 
-app = FastAPI(title="Nifty Scanner API", version="1.0.0")
+
+def _paper_worker_loop() -> None:
+    """Background loop ticking live paper trading every 20s when enabled."""
+    while not PAPER_STOP_EVENT.wait(20.0):
+        try:
+            snap = PAPER_ENGINE.get_snapshot()
+            if snap["enabled"]:
+                run_paper_tick(replay_unprocessed=False, raise_on_auth=False)
+        except Exception as exc:  # pragma: no cover - defensive worker guard
+            PAPER_ENGINE.set_error(str(exc))
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    PAPER_STOP_EVENT.clear()
+    worker = threading.Thread(target=_paper_worker_loop, name="ut-bot-paper-worker", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        PAPER_STOP_EVENT.set()
+        worker.join(timeout=2.0)
+
+
+app = FastAPI(title="Nifty Scanner API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -831,6 +861,157 @@ def ut_bot_tsl_strategy(
         "missing_symbols": missing,
         "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
     }
+
+
+class PaperStartRequest(BaseModel):
+    symbols: str = Field(default="BEML", min_length=1, max_length=1500)
+    timeframe: str = Field(default="1m")
+    key_value: float = Field(default=6.0, ge=0.1, le=30.0)
+    atr_period: int = Field(default=2, ge=1, le=100)
+    target_pts: float = Field(default=8.0, ge=0.5, le=5000.0)
+    initial_sl_pts: float = Field(default=4.0, ge=0.5, le=5000.0)
+    trail_step_pts: float = Field(default=3.0, ge=0.5, le=5000.0)
+    trail_shift_pts: float = Field(default=1.0, ge=0.1, le=5000.0)
+    qty: int = Field(default=1, ge=1, le=100000)
+    initial_capital: float = Field(default=100000.0, ge=1000.0, le=100000000.0)
+    fee_pct: float = Field(default=0.0, ge=0.0, le=5.0)
+    market_hours_only: bool = True
+
+
+def run_paper_tick(replay_unprocessed: bool = False, raise_on_auth: bool = True) -> dict[str, Any]:
+    """Fetch fresh candles for paper symbols and advance the paper trading engine."""
+    snap = PAPER_ENGINE.get_snapshot()
+    access_token = load_access_token()
+    if not access_token:
+        msg = "Please log in to Upstox to evaluate live paper trades."
+        PAPER_ENGINE.set_error(msg)
+        if raise_on_auth:
+            raise HTTPException(status_code=401, detail=msg)
+        return PAPER_ENGINE.get_snapshot()
+
+    timeframe = snap["timeframe"]
+    if timeframe not in TIMEFRAME_CONFIG:
+        timeframe = "1m"
+
+    instrument_keys = get_upstox_instruments()
+    active_symbols = list(dict.fromkeys(snap["symbols"] + [p["symbol"] for p in snap["open_positions"]]))[:30]
+    mapped = [(sym, instrument_keys[sym]) for sym in active_symbols if sym in instrument_keys]
+    if not mapped:
+        msg = "No valid NSE equity tickers matched Upstox instruments for paper trading."
+        PAPER_ENGINE.set_error(msg)
+        if raise_on_auth:
+            raise HTTPException(status_code=400, detail=msg)
+        return PAPER_ENGINE.get_snapshot()
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    lookback_days = 60 if timeframe == "1D" else 15
+    candles_by_symbol: dict[str, list[list[Any]]] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {
+                pool.submit(
+                    fetch_candles_for_timeframe,
+                    key,
+                    access_token,
+                    timeframe,
+                    lookback_days,
+                    today,
+                ): sym
+                for sym, key in mapped
+            }
+            for future in as_completed(futures):
+                sym = futures[future]
+                candles_by_symbol[sym] = future.result()
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            SESSION_FILE.unlink(missing_ok=True)
+            PAPER_ENGINE.set_error(exc.detail)
+        if raise_on_auth:
+            raise
+        return PAPER_ENGINE.get_snapshot()
+
+    return PAPER_ENGINE.process_candles(
+        candles_by_symbol=candles_by_symbol,
+        now_ist=datetime.now(ZoneInfo("Asia/Kolkata")),
+        replay_unprocessed=replay_unprocessed,
+    )
+
+
+@app.get("/api/strategy/ut-bot-tsl/paper")
+def get_ut_bot_tsl_paper() -> dict[str, Any]:
+    """Return current live paper trading portfolio, positions, and order log."""
+    return PAPER_ENGINE.get_snapshot()
+
+
+@app.post("/api/strategy/ut-bot-tsl/paper/start")
+def start_ut_bot_tsl_paper(payload: PaperStartRequest) -> dict[str, Any]:
+    """Start or update live paper trading for UT Bot Stepped TSL."""
+    if payload.timeframe not in TIMEFRAME_CONFIG:
+        raise HTTPException(
+            status_code=422,
+            detail=f"timeframe must be one of: {', '.join(TIMEFRAME_CONFIG.keys())}.",
+        )
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before starting paper trading.")
+
+    symbols = [s.strip().upper() for s in payload.symbols.split(",") if s.strip()]
+    if not symbols:
+        raise HTTPException(status_code=422, detail="Provide at least one stock symbol.")
+
+    instrument_keys = get_upstox_instruments()
+    valid_symbols = [s for s in dict.fromkeys(symbols) if s in instrument_keys][:30]
+    if not valid_symbols:
+        raise HTTPException(status_code=400, detail="No valid NSE equity tickers matched Upstox instruments.")
+
+    config = UtBotTslConfig(
+        key_value=payload.key_value,
+        atr_period=payload.atr_period,
+        target_pts=payload.target_pts,
+        initial_sl_pts=payload.initial_sl_pts,
+        trail_step_pts=payload.trail_step_pts,
+        trail_shift_pts=payload.trail_shift_pts,
+        qty=payload.qty,
+        initial_capital=payload.initial_capital,
+        fee_pct=payload.fee_pct,
+    )
+    PAPER_ENGINE.start(
+        symbols=valid_symbols,
+        timeframe=payload.timeframe,
+        config=config,
+        market_hours_only=payload.market_hours_only,
+    )
+    return run_paper_tick(replay_unprocessed=False, raise_on_auth=True)
+
+
+@app.post("/api/strategy/ut-bot-tsl/paper/stop")
+def stop_ut_bot_tsl_paper() -> dict[str, Any]:
+    """Pause live paper trading execution."""
+    return PAPER_ENGINE.stop()
+
+
+@app.post("/api/strategy/ut-bot-tsl/paper/tick")
+def tick_ut_bot_tsl_paper(replay: bool = Query(default=False)) -> dict[str, Any]:
+    """Poll latest Upstox candles and execute any newly confirmed paper orders."""
+    snap = PAPER_ENGINE.get_snapshot()
+    if not snap["enabled"] and not replay:
+        return snap
+    return run_paper_tick(replay_unprocessed=replay, raise_on_auth=True)
+
+
+@app.post("/api/strategy/ut-bot-tsl/paper/close")
+def close_ut_bot_tsl_paper_position(symbol: str = Query(min_length=1, max_length=40)) -> dict[str, Any]:
+    """Manually square off an open paper position at its latest market price."""
+    try:
+        return PAPER_ENGINE.manual_close_position(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/strategy/ut-bot-tsl/paper/reset")
+def reset_ut_bot_tsl_paper(initial_capital: float | None = Query(default=None, ge=1000.0, le=100000000.0)) -> dict[str, Any]:
+    """Reset paper trading positions, trade history, and P&L."""
+    return PAPER_ENGINE.reset(initial_capital=initial_capital)
 
 
 @app.post("/api/logout")

@@ -3,7 +3,9 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -11,12 +13,15 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.ut_bot_tsl_paper import UtBotPaperEngine, is_nse_market_open  # noqa: E402
 from app.ut_bot_tsl_strategy import (  # noqa: E402
     UtBotTslConfig,
     evaluate_ut_bot_tsl_portfolio,
     prepare_ut_bot_tsl_indicators,
     simulate_ut_bot_tsl_stock,
 )
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def make_minute_candles(prices: list[tuple[float, float, float, float]]) -> list[list[object]]:
@@ -96,6 +101,77 @@ class UtBotTslStrategyTests(unittest.TestCase):
         self.assertEqual(target_hits[0]["side"], "SHORT")
         self.assertAlmostEqual(target_hits[0]["points"], 8.0, places=2)
         self.assertEqual(res["current_states"][0]["position"], "LONG")
+
+    def test_paper_engine_live_execution_persistence_and_manual_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = Path(tmpdir) / "paper.json"
+            engine = UtBotPaperEngine(state_path)
+            cfg = UtBotTslConfig(
+                key_value=1.5,
+                atr_period=2,
+                target_pts=8.0,
+                initial_sl_pts=4.0,
+                trail_step_pts=3.0,
+                trail_shift_pts=1.0,
+                qty=5,
+                initial_capital=100000.0,
+            )
+
+            # Market hours check
+            self.assertTrue(is_nse_market_open(datetime(2026, 12, 11, 10, 0, tzinfo=IST))[0])
+            self.assertFalse(is_nse_market_open(datetime(2026, 12, 11, 16, 0, tzinfo=IST))[0])
+
+            # Initial 5 bars (downtrend) before start -> should anchor without trading historically.
+            base_prices = [
+                (105.0, 105.5, 104.5, 105.0),
+                (103.0, 103.5, 102.5, 103.0),
+                (101.0, 101.5, 100.5, 101.0),
+                (99.0, 99.5, 98.5, 99.0),
+                (98.0, 98.5, 97.5, 98.0),
+            ]
+            t_start = datetime(2026, 12, 9, 9, 20, 10, tzinfo=IST)
+            engine.start(["BEML"], "1m", cfg, market_hours_only=True, now_ist=t_start)
+            snap0 = engine.process_candles({"BEML": make_minute_candles(base_prices)}, now_ist=t_start)
+            self.assertEqual(snap0["summary"]["open_positions_count"], 0)
+            self.assertEqual(snap0["summary"]["closed_trades"], 0)
+
+            # New confirmed bar at 09:20 triggers UT Bot BUY at 101.5 (evaluated at 09:21:05).
+            prices_buy = base_prices + [(98.5, 101.8, 98.5, 101.5)]
+            t_buy = datetime(2026, 12, 9, 9, 21, 5, tzinfo=IST)
+            snap1 = engine.process_candles({"BEML": make_minute_candles(prices_buy)}, now_ist=t_buy)
+            self.assertEqual(snap1["summary"]["open_positions_count"], 1)
+            pos = snap1["open_positions"][0]
+            self.assertEqual(pos["side"], "LONG")
+            self.assertAlmostEqual(pos["entry_price"], 101.5)
+            self.assertAlmostEqual(pos["active_sl"], 97.5)
+            self.assertAlmostEqual(pos["active_target"], 109.5)
+
+            # Next confirmed bar moves high to 105.0 (+3.5 pts >= 3.0) -> TSL shifts +1 to 98.5!
+            prices_tsl = prices_buy + [(101.5, 105.0, 101.0, 104.0)]
+            t_tsl = datetime(2026, 12, 9, 9, 22, 5, tzinfo=IST)
+            snap2 = engine.process_candles({"BEML": make_minute_candles(prices_tsl)}, now_ist=t_tsl)
+            pos2 = snap2["open_positions"][0]
+            self.assertEqual(pos2["trailing_steps"], 1)
+            self.assertAlmostEqual(pos2["active_sl"], 98.5)
+            self.assertGreater(snap2["summary"]["unrealized_pnl"], 0.0)
+
+            # Reload from disk to verify persistence, then manually close at 104.5.
+            reloaded = UtBotPaperEngine(state_path)
+            snap_closed = reloaded.manual_close_position("BEML", exit_price=104.5, now_ist=t_tsl)
+            self.assertEqual(snap_closed["summary"]["open_positions_count"], 0)
+            self.assertEqual(snap_closed["summary"]["closed_trades"], 1)
+            self.assertAlmostEqual(snap_closed["summary"]["realized_pnl"], 15.0)  # (104.5 - 101.5) * 5
+
+            # Replay test outside market hours also works cleanly.
+            reloaded.reset()
+            reloaded.start(["BEML"], "1m", cfg, market_hours_only=True, now_ist=datetime(2026, 12, 9, 18, 0, tzinfo=IST))
+            prices_exit = prices_tsl + [(103.5, 103.8, 98.2, 99.0)]
+            snap_replay = reloaded.process_candles(
+                {"BEML": make_minute_candles(prices_exit)},
+                now_ist=datetime(2026, 12, 9, 18, 0, tzinfo=IST),
+                replay_unprocessed=True,
+            )
+            self.assertGreaterEqual(snap_replay["summary"]["closed_trades"], 1)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ const INITIAL_BACKTEST_STATE = {
 };
 
 const INITIAL_TSL_STATE = {
+  mode: "backtest",
   params: {
     symbols: "BEML",
     timeframe: "1m",
@@ -87,8 +88,10 @@ const INITIAL_TSL_STATE = {
     qty: 1,
     initialCapital: 100000,
     feePct: 0.0,
+    marketHoursOnly: true,
   },
   result: null,
+  paper: null,
   autoRefresh: false,
 };
 
