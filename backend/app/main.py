@@ -26,6 +26,7 @@ from app.sleeping_stock_strategy import (
     run_sleeping_backtest_pipeline,
 )
 from app.ut_bot_strategy import evaluate_ut_bot_strategy
+from app.ut_bot_tsl_strategy import UtBotTslConfig, evaluate_ut_bot_tsl_portfolio
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -655,6 +656,179 @@ def backtest_sleeping_stock(
         **result,
         "missing_symbols": missing,
         "used_cache": not need_network,
+        "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
+    }
+
+
+TIMEFRAME_CONFIG: dict[str, tuple[str, int]] = {
+    "1m": ("minutes", 1),
+    "3m": ("minutes", 3),
+    "5m": ("minutes", 5),
+    "15m": ("minutes", 15),
+    "30m": ("minutes", 30),
+    "60m": ("minutes", 60),
+    "1D": ("days", 1),
+}
+HIST_TF_CACHE: dict[tuple[str, str, str, int], list[list[Any]]] = {}
+
+
+def fetch_candles_for_timeframe(
+    instrument_key: str,
+    access_token: str,
+    timeframe: str,
+    lookback_days: int,
+    today_date,
+) -> list[list[Any]]:
+    """Fetch historical + today's intraday candles for an adjustable timeframe."""
+    unit, interval = TIMEFRAME_CONFIG[timeframe]
+    today_iso = today_date.isoformat()
+    cache_key = (instrument_key, timeframe, today_iso, lookback_days)
+    historical_candles = HIST_TF_CACHE.get(cache_key)
+
+    if historical_candles is None:
+        end_date = today_date - timedelta(days=1)
+        warmup_days = 45 if unit == "days" else 5
+        start_date = end_date - timedelta(days=lookback_days + warmup_days)
+        max_chunk = 3600 if unit == "days" else (25 if interval <= 15 else 50)
+        collected: list[list[Any]] = []
+        chunk_end = end_date
+
+        while chunk_end >= start_date:
+            chunk_start = max(start_date, chunk_end - timedelta(days=max_chunk))
+            url = (
+                f"{UPSTOX_HISTORICAL_URL}/{quote(instrument_key, safe='')}"
+                f"/{unit}/{interval}/{chunk_end.isoformat()}/{chunk_start.isoformat()}"
+            )
+            try:
+                resp = requests.get(
+                    url,
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+                    timeout=30,
+                )
+            except requests.RequestException:
+                resp = None
+
+            if resp is not None and resp.status_code in (401, 403):
+                raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+            if resp is not None and resp.ok:
+                try:
+                    candles = resp.json().get("data", {}).get("candles", []) or []
+                    if candles:
+                        collected.extend(candles)
+                except (ValueError, AttributeError):
+                    pass
+            chunk_end = chunk_start - timedelta(days=1)
+
+        historical_candles = collected
+        HIST_TF_CACHE[cache_key] = historical_candles
+
+    intraday_candles: list[list[Any]] = []
+    if unit == "minutes":
+        intraday_url = f"{UPSTOX_INTRADAY_URL}/{quote(instrument_key, safe='')}/minutes/{interval}"
+        try:
+            intra_resp = requests.get(
+                intraday_url,
+                headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+                timeout=20,
+            )
+            if intra_resp.status_code in (401, 403):
+                raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+            if intra_resp.ok:
+                intraday_candles = intra_resp.json().get("data", {}).get("candles", []) or []
+        except requests.RequestException:
+            intraday_candles = []
+
+    return historical_candles + intraday_candles
+
+
+@app.get("/api/strategy/ut-bot-tsl")
+def ut_bot_tsl_strategy(
+    symbols: str = Query(default="BEML", min_length=1, max_length=1500),
+    timeframe: str = Query(default="1m"),
+    lookback_days: int = Query(default=10, ge=1, le=730),
+    key_value: float = Query(default=6.0, ge=0.1, le=30.0),
+    atr_period: int = Query(default=2, ge=1, le=100),
+    target_pts: float = Query(default=8.0, ge=0.5, le=5000.0),
+    initial_sl_pts: float = Query(default=4.0, ge=0.5, le=5000.0),
+    trail_step_pts: float = Query(default=3.0, ge=0.5, le=5000.0),
+    trail_shift_pts: float = Query(default=1.0, ge=0.1, le=5000.0),
+    qty: int = Query(default=1, ge=1, le=100000),
+    initial_capital: float = Query(default=100000.0, ge=1000.0, le=100000000.0),
+    fee_pct: float = Query(default=0.0, ge=0.0, le=5.0),
+) -> dict[str, Any]:
+    """Run the Long & Short UT Bot + Stepped Points Trailing SL strategy on an adjustable timeframe."""
+    if timeframe not in TIMEFRAME_CONFIG:
+        raise HTTPException(
+            status_code=422,
+            detail=f"timeframe must be one of: {', '.join(TIMEFRAME_CONFIG.keys())}.",
+        )
+    unit, _interval = TIMEFRAME_CONFIG[timeframe]
+    if unit == "minutes" and lookback_days > 90:
+        raise HTTPException(status_code=422, detail="Intraday minute lookback is capped at 90 days.")
+
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before running this strategy.")
+
+    instrument_keys = get_upstox_instruments()
+    requested = [sym.strip().upper() for sym in symbols.split(",") if sym.strip()]
+    unique_tickers = list(dict.fromkeys(requested))[:30]
+    mapped = [
+        (ticker, ticker, instrument_keys[ticker])
+        for ticker in unique_tickers
+        if ticker in instrument_keys
+    ]
+    missing = [ticker for ticker in unique_tickers if ticker not in instrument_keys]
+    if not mapped:
+        raise HTTPException(status_code=400, detail="No valid NSE equity tickers matched Upstox instruments.")
+
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    start_date = today - timedelta(days=lookback_days)
+    start_ts = pd.Timestamp(start_date)
+
+    stock_candles: dict[str, tuple[str, list[list[Any]]]] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {
+                pool.submit(
+                    fetch_candles_for_timeframe,
+                    key,
+                    access_token,
+                    timeframe,
+                    lookback_days,
+                    today,
+                ): (ticker, company)
+                for ticker, company, key in mapped
+            }
+            for future in as_completed(futures):
+                ticker, company = futures[future]
+                stock_candles[ticker] = (company, future.result())
+    except HTTPException:
+        SESSION_FILE.unlink(missing_ok=True)
+        raise
+
+    config = UtBotTslConfig(
+        key_value=key_value,
+        atr_period=atr_period,
+        target_pts=target_pts,
+        initial_sl_pts=initial_sl_pts,
+        trail_step_pts=trail_step_pts,
+        trail_shift_pts=trail_shift_pts,
+        qty=qty,
+        initial_capital=initial_capital,
+        fee_pct=fee_pct,
+    )
+    result = evaluate_ut_bot_tsl_portfolio(
+        stock_candles=stock_candles,
+        config=config,
+        start_ts=start_ts,
+        is_intraday=(unit == "minutes"),
+    )
+    return {
+        **result,
+        "timeframe": timeframe,
+        "lookback_days": lookback_days,
+        "missing_symbols": missing,
         "generated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds"),
     }
 

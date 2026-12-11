@@ -73,6 +73,25 @@ const INITIAL_BACKTEST_STATE = {
   result: null,
 };
 
+const INITIAL_TSL_STATE = {
+  params: {
+    symbols: "BEML",
+    timeframe: "1m",
+    lookbackDays: 10,
+    keyValue: 6.0,
+    atrPeriod: 2,
+    targetPts: 8.0,
+    initialSlPts: 4.0,
+    trailStepPts: 3.0,
+    trailShiftPts: 1.0,
+    qty: 1,
+    initialCapital: 100000,
+    feePct: 0.0,
+  },
+  result: null,
+  autoRefresh: false,
+};
+
 function App() {
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
@@ -84,6 +103,7 @@ function App() {
   const [scanState, setScanState] = useState(INITIAL_SCAN_STATE);
   const [liveState, setLiveState] = useState(INITIAL_LIVE_STATE);
   const [backtestState, setBacktestState] = useState(INITIAL_BACKTEST_STATE);
+  const [tslState, setTslState] = useState(INITIAL_TSL_STATE);
 
   useEffect(() => {
     loadProfile(true);
@@ -142,6 +162,7 @@ function App() {
       setScanState(INITIAL_SCAN_STATE);
       setLiveState(INITIAL_LIVE_STATE);
       setBacktestState(INITIAL_BACKTEST_STATE);
+      setTslState(INITIAL_TSL_STATE);
       setActiveTab("overview");
     }
   }
@@ -178,6 +199,8 @@ function App() {
           onLiveUpdate={setLiveState}
           backtestState={backtestState}
           onBacktestUpdate={setBacktestState}
+          tslState={tslState}
+          onTslUpdate={setTslState}
         />
       )}
     </div>

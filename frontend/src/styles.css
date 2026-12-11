@@ -3027,8 +3027,15 @@ a:focus-visible {
   font-size: 13px;
 }
 
+.timeframe-input-wide {
+  grid-column: span 2;
+}
+
 @media (max-width: 900px) {
   .funnel-strip {
     grid-template-columns: repeat(2, minmax(100px, 1fr));
+  }
+  .timeframe-input-wide {
+    grid-column: 1 / -1;
   }
 }

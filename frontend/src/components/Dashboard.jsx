@@ -8,6 +8,7 @@ import {
   ChevronDown,
   CircleHelp,
   Command,
+  Crosshair,
   History,
   LayoutDashboard,
   LockKeyhole,
@@ -24,12 +25,14 @@ import { Brand } from "./Brand";
 import { LiveStrategyPanel } from "./LiveStrategyPanel";
 import { SetupGuideModal } from "./SetupGuideModal";
 import { SignalsPanel } from "./SignalsPanel";
+import { UtBotTslPanel } from "./UtBotTslPanel";
 
 const TABS = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "user", label: "User", icon: UserRound },
   { id: "signals", label: "Signals", icon: BarChart3 },
   { id: "live", label: "Live UT Bot", icon: Radio },
+  { id: "ut-tsl", label: "UT Bot TSL", icon: Crosshair },
   { id: "backtest", label: "Backtest", icon: History },
 ];
 
@@ -46,6 +49,8 @@ export function Dashboard({
   onLiveUpdate,
   backtestState,
   onBacktestUpdate,
+  tslState,
+  onTslUpdate,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -118,6 +123,9 @@ export function Dashboard({
               )}
               {id === "backtest" && backtestTradeCount !== null && (
                 <span className="nav-badge tabular">{backtestTradeCount}</span>
+              )}
+              {id === "ut-tsl" && tslState?.autoRefresh && (
+                <span className="nav-badge">LIVE</span>
               )}
             </button>
           ))}
@@ -247,6 +255,8 @@ export function Dashboard({
                   ? "NIFTY 100 · DAILY SCAN"
                   : activeTab === "live"
                   ? "INTRADAY · 60S AUTO-REFRESH"
+                  : activeTab === "ut-tsl"
+                  ? "PINE V5 · STEPPED TRAILING SL"
                   : activeTab === "backtest"
                   ? "NIFTY 100 · MULTI-YEAR BACKTEST"
                   : "ACCOUNT OVERVIEW"}
@@ -258,6 +268,8 @@ export function Dashboard({
                   ? "Welcome to Northstar"
                   : activeTab === "live"
                   ? "UT Bot + 200 HMA"
+                  : activeTab === "ut-tsl"
+                  ? "UT Bot Stepped TSL"
                   : activeTab === "backtest"
                   ? "Strategy Backtest"
                   : "Market signals"}
@@ -269,6 +281,8 @@ export function Dashboard({
                   ? "Your Upstox workspace is connected and ready to scan Nifty 100 daily trends."
                   : activeTab === "live"
                   ? "Live minute-by-minute BUY and SELL alerts from your TradingView Pine strategy."
+                  : activeTab === "ut-tsl"
+                  ? "Long & short UT Bot reversals with adjustable timeframe, target, initial SL, and stepped trailing SL."
                   : activeTab === "backtest"
                   ? "Simulate the Sleeping Stock Breakout + Retest Pine strategy across Nifty 100 and track overall P&L."
                   : "Scan Nifty 100 constituents for recent daily SMA crossovers and volume confirmation."}
@@ -309,6 +323,8 @@ export function Dashboard({
             <SignalsPanel scanState={scanState} onScanUpdate={onScanUpdate} />
           ) : activeTab === "live" ? (
             <LiveStrategyPanel liveState={liveState} onLiveUpdate={onLiveUpdate} />
+          ) : activeTab === "ut-tsl" ? (
+            <UtBotTslPanel tslState={tslState} onTslUpdate={onTslUpdate} />
           ) : activeTab === "backtest" ? (
             <BacktestPanel backtestState={backtestState} onBacktestUpdate={onBacktestUpdate} />
           ) : (
