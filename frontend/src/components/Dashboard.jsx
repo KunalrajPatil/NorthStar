@@ -43,6 +43,7 @@ export function Dashboard({
   onLogout,
   onRefresh,
   loading,
+  redirectUri = "http://localhost:8000/callback",
   scanState,
   onScanUpdate,
   liveState,
@@ -351,6 +352,7 @@ export function Dashboard({
         isOpen={guideOpen}
         onClose={() => setGuideOpen(false)}
         mode="workspace"
+        redirectUri={redirectUri}
       />
     </div>
   );

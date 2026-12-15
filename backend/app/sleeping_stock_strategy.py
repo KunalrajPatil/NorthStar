@@ -5,8 +5,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
+from io import StringIO
 import math
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -847,10 +849,47 @@ def fetch_daily_history_chunked(
     return normalize_candles_df(all_candles)
 
 
-def all_stocks_cached(symbols: list[str], cache_dir: Path, from_date: date, to_date: date) -> bool:
-    """Return True when every symbol has a local CSV cache covering [from_date, to_date]."""
+_SAFE_SYMBOL_RE = re.compile(r"^[A-Z0-9._&-]{1,32}$")
+
+
+def _safe_cache_path(cache_dir: Path, symbol: str) -> Path:
+    """Resolve symbol cache path safely inside `cache_dir`, blocking path traversal."""
+    clean = symbol.strip().upper()
+    if not _SAFE_SYMBOL_RE.fullmatch(clean) or ".." in clean:
+        raise ValueError(f"Invalid ticker symbol for cache access: {symbol!r}")
+    base = cache_dir.resolve()
+    target = (base / f"{clean}.csv").resolve()
+    if target.parent != base:
+        raise ValueError(f"Unsafe cache path for symbol: {symbol!r}")
+    return target
+
+
+def all_stocks_cached(
+    symbols: list[str],
+    cache_dir: Path,
+    from_date: date,
+    to_date: date,
+    storage: Any = None,
+) -> bool:
+    """Return True when every symbol has a local CSV or DB cache covering [from_date, to_date]."""
+    db_dates = storage.get_daily_cache_dates(symbols) if storage is not None else {}
+    min_req = from_date + timedelta(days=15)
+    max_req = to_date - timedelta(days=5)
+
     for sym in symbols:
-        cache_path = cache_dir / f"{sym}.csv"
+        db_span = db_dates.get(sym.strip().upper())
+        if db_span is not None:
+            try:
+                d_min = date.fromisoformat(db_span[0])
+                d_max = date.fromisoformat(db_span[1])
+                if d_min <= min_req and d_max >= max_req:
+                    continue
+            except ValueError:
+                pass
+        try:
+            cache_path = _safe_cache_path(cache_dir, sym)
+        except ValueError:
+            return False
         if not cache_path.exists():
             return False
         try:
@@ -858,7 +897,7 @@ def all_stocks_cached(symbols: list[str], cache_dir: Path, from_date: date, to_d
             if cached.empty:
                 return False
             dates = pd.to_datetime(cached["date"]).dt.date
-            if dates.min() > (from_date + timedelta(days=15)) or dates.max() < (to_date - timedelta(days=5)):
+            if dates.min() > min_req or dates.max() < max_req:
                 return False
         except (OSError, ValueError, KeyError):
             return False
@@ -873,16 +912,35 @@ def load_or_fetch_stock_candles(
     from_date: date,
     to_date: date,
     refresh_cache: bool,
+    storage: Any = None,
 ) -> tuple[str, pd.DataFrame]:
-    """Load cached daily candles when covering [from_date, to_date], else fetch from Upstox."""
-    cache_path = cache_dir / f"{symbol}.csv"
+    """Load cached daily candles (DB or CSV) when covering [from_date, to_date], else fetch from Upstox."""
+    cache_path = _safe_cache_path(cache_dir, symbol)
+    min_req = from_date + timedelta(days=15)
+    max_req = to_date - timedelta(days=5)
+
+    if not refresh_cache and storage is not None:
+        db_entry = storage.get_daily_cache(symbol)
+        if db_entry is not None:
+            try:
+                d_min = date.fromisoformat(db_entry[0])
+                d_max = date.fromisoformat(db_entry[1])
+                if d_min <= min_req and d_max >= max_req:
+                    cached = normalize_candles_df(pd.read_csv(StringIO(db_entry[2])))
+                    if not cached.empty:
+                        return symbol, cached
+            except (ValueError, KeyError):
+                pass
+
     if not refresh_cache and cache_path.exists():
         try:
             cached = normalize_candles_df(pd.read_csv(cache_path))
             if not cached.empty:
                 min_d = cached["date"].iloc[0]
                 max_d = cached["date"].iloc[-1]
-                if min_d <= (from_date + timedelta(days=15)) and max_d >= (to_date - timedelta(days=5)):
+                if min_d <= min_req and max_d >= max_req:
+                    if storage is not None:
+                        storage.set_daily_cache(symbol, min_d.isoformat(), max_d.isoformat(), cached.to_csv(index=False))
                     return symbol, cached
         except (OSError, ValueError, KeyError):
             pass
@@ -892,8 +950,13 @@ def load_or_fetch_stock_candles(
 
     df = fetch_daily_history_chunked(session, instrument_key, from_date, to_date)
     if not df.empty:
+        csv_text = df.to_csv(index=False)
+        if storage is not None:
+            storage.set_daily_cache(symbol, df["date"].iloc[0].isoformat(), df["date"].iloc[-1].isoformat(), csv_text)
         cache_dir.mkdir(parents=True, exist_ok=True)
-        df.to_csv(cache_path, index=False)
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(csv_text, encoding="utf-8")
+        tmp_path.replace(cache_path)
     return symbol, df
 
 
@@ -921,6 +984,7 @@ def run_sleeping_backtest_pipeline(
     end_date: date,
     refresh_cache: bool = False,
     progress_callback: Any = None,
+    storage: Any = None,
 ) -> dict[str, Any]:
     """Fetch/load candles for mapped instruments and run single-stock + portfolio backtests."""
     history_from_date = compute_warmup_start(
@@ -946,6 +1010,7 @@ def run_sleeping_backtest_pipeline(
                 history_from_date,
                 end_date,
                 refresh_cache,
+                storage,
             ): sym
             for sym, _comp, key in mapped
         }

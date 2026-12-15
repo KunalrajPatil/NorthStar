@@ -13,7 +13,9 @@ import {
   X,
 } from "lucide-react";
 
-const API_ROOT = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import { NumericInput } from "./NumericInput";
+import { apiFetch } from "../utils/api";
+import { csvEscape } from "../utils/csv";
 
 const SMA_PRESETS = [
   { label: "6 / 30 Default", short: 6, long: 30 },
@@ -33,11 +35,6 @@ function formatCompactVolume(volume) {
 function calcSpreadPct(signal) {
   if (!signal.sma_long) return 0;
   return ((signal.sma_short - signal.sma_long) / signal.sma_long) * 100;
-}
-
-function csvEscape(value) {
-  const str = String(value ?? "");
-  return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 
 function SortButton({ label, columnKey, sortConfig, onSort, alignRight = false }) {
@@ -90,6 +87,10 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
   async function generateSignals(event) {
     event.preventDefault();
     const { shortSma, longSma, lookbackDays, maxStocks } = params;
+    if (![shortSma, longSma, lookbackDays, maxStocks].every((v) => v !== "" && Number.isFinite(Number(v)))) {
+      setError("Please enter valid numbers for all scan fields.");
+      return;
+    }
     if (shortSma >= longSma) {
       setError("Short SMA must be smaller than Long SMA.");
       return;
@@ -119,7 +120,7 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
         lookback_days: String(lookbackDays),
         max_stocks: String(maxStocks),
       });
-      const response = await fetch(`${API_ROOT}/api/signals?${query}`);
+      const response = await apiFetch(`/api/signals?${query}`);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(
@@ -276,12 +277,11 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
           <label className={`signal-input ${invalidSmaPair ? "invalid" : ""}`}>
             <span>Short SMA</span>
             <div>
-              <input
-                type="number"
-                min="2"
-                max="100"
+              <NumericInput
+                integer
                 value={params.shortSma}
-                onChange={(event) => updateParam("shortSma", Number(event.target.value))}
+                fallback={6}
+                onChange={(val) => updateParam("shortSma", val)}
                 required
               />
               <small>days</small>
@@ -291,12 +291,11 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
           <label className={`signal-input ${invalidSmaPair ? "invalid" : ""}`}>
             <span>Long SMA</span>
             <div>
-              <input
-                type="number"
-                min="3"
-                max="200"
+              <NumericInput
+                integer
                 value={params.longSma}
-                onChange={(event) => updateParam("longSma", Number(event.target.value))}
+                fallback={30}
+                onChange={(val) => updateParam("longSma", val)}
                 required
               />
               <small>days</small>
@@ -306,12 +305,11 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
           <label className="signal-input">
             <span>Lookback Days</span>
             <div>
-              <input
-                type="number"
-                min="1"
-                max="3050"
+              <NumericInput
+                integer
                 value={params.lookbackDays}
-                onChange={(event) => updateParam("lookbackDays", Number(event.target.value))}
+                fallback={180}
+                onChange={(val) => updateParam("lookbackDays", val)}
                 required
               />
               <small>days</small>
@@ -321,12 +319,11 @@ export function SignalsPanel({ scanState, onScanUpdate }) {
           <label className="signal-input">
             <span>Max Stocks</span>
             <div>
-              <input
-                type="number"
-                min="1"
-                max="100"
+              <NumericInput
+                integer
                 value={params.maxStocks}
-                onChange={(event) => updateParam("maxStocks", Number(event.target.value))}
+                fallback={100}
+                onChange={(val) => updateParam("maxStocks", val)}
                 required
               />
               <small>of 100</small>

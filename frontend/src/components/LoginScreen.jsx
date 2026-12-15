@@ -13,12 +13,37 @@ import {
 import { Brand } from "./Brand";
 import { SetupGuideModal } from "./SetupGuideModal";
 
-export function LoginScreen({ form, setForm, onSubmit, loading, error }) {
+export function LoginScreen({
+  form,
+  setForm,
+  onSubmit,
+  loading,
+  error,
+  authRequired = false,
+  workspaceUnlocked = true,
+  onUnlockWorkspace,
+  onLockWorkspace,
+  unlocking = false,
+  redirectUri = "http://localhost:8000/callback",
+}) {
   const [showSecret, setShowSecret] = useState(false);
+  const [showAccessKey, setShowAccessKey] = useState(false);
+  const [accessKeyInput, setAccessKeyInput] = useState("");
   const [guideOpen, setGuideOpen] = useState(false);
+
+  const locked = Boolean(authRequired && !workspaceUnlocked);
 
   const update = (key) => (event) =>
     setForm((current) => ({ ...current, [key]: event.target.value }));
+
+  async function handleUnlockSubmit(event) {
+    event.preventDefault();
+    if (!onUnlockWorkspace) return;
+    const ok = await onUnlockWorkspace(accessKeyInput);
+    if (ok) {
+      setAccessKeyInput("");
+    }
+  }
 
   return (
     <main className="login-layout">
@@ -116,110 +141,186 @@ export function LoginScreen({ form, setForm, onSubmit, loading, error }) {
           <div className="mobile-brand">
             <Brand />
           </div>
-          <span className="form-kicker">WELCOME BACK</span>
-          <h2>Connect to Upstox</h2>
-          <p className="form-intro">
-            Enter your Upstox API credentials and a fresh authorization code to unlock your scanner.
-          </p>
+          {locked ? (
+            <>
+              <span className="form-kicker">PROTECTED WORKSPACE</span>
+              <h2>Unlock Northstar</h2>
+              <p className="form-intro">
+                This server requires a workspace access key before connecting to Upstox or accessing
+                cached market strategies.
+              </p>
 
-          <form className="login-form" onSubmit={onSubmit}>
-            <label htmlFor="api-key">API Key</label>
-            <div className="input-wrap">
-              <Command size={17} />
-              <input
-                id="api-key"
-                autoComplete="off"
-                placeholder="Enter your Upstox API key"
-                value={form.api_key}
-                onChange={update("api_key")}
-                required
-              />
-            </div>
+              <form className="login-form" onSubmit={handleUnlockSubmit}>
+                <label htmlFor="workspace-access-key">Workspace Access Key</label>
+                <div className="input-wrap">
+                  <LockKeyhole size={17} />
+                  <input
+                    id="workspace-access-key"
+                    type={showAccessKey ? "text" : "password"}
+                    autoComplete="current-password"
+                    placeholder="Enter APP_ACCESS_KEY"
+                    value={accessKeyInput}
+                    onChange={(event) => setAccessKeyInput(event.target.value)}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="visibility-toggle"
+                    onClick={() => setShowAccessKey((prev) => !prev)}
+                    aria-label={showAccessKey ? "Hide access key" : "Show access key"}
+                  >
+                    {showAccessKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
 
-            <label htmlFor="api-secret">API Secret</label>
-            <div className="input-wrap">
-              <LockKeyhole size={17} />
-              <input
-                id="api-secret"
-                type={showSecret ? "text" : "password"}
-                autoComplete="new-password"
-                placeholder="Enter your API secret"
-                value={form.api_secret}
-                onChange={update("api_secret")}
-                required
-              />
-              <button
-                type="button"
-                className="visibility-toggle"
-                onClick={() => setShowSecret((prev) => !prev)}
-                aria-label={showSecret ? "Hide API secret" : "Show API secret"}
-              >
-                {showSecret ? <EyeOff size={16} /> : <Eye size={16} />}
-              </button>
-            </div>
+                {error && (
+                  <div className="error-message" role="alert">
+                    {error}
+                  </div>
+                )}
 
-            <div className="label-line">
-              <label htmlFor="request-token">Request Token</label>
-              <span>ONE-TIME CODE</span>
-            </div>
-            <div className="input-wrap">
-              <ShieldCheck size={17} />
-              <input
-                id="request-token"
-                autoComplete="off"
-                placeholder="Paste the code from Upstox redirect"
-                value={form.request_token}
-                onChange={update("request_token")}
-                required
-              />
-            </div>
+                <button className="primary-button" type="submit" disabled={unlocking}>
+                  {unlocking ? (
+                    <>
+                      <span className="spinner" /> Verifying access key…
+                    </>
+                  ) : (
+                    <>
+                      Unlock workspace <ArrowRight size={17} />
+                    </>
+                  )}
+                </button>
+              </form>
 
-            {error && (
-              <div className="error-message" role="alert">
-                {error}
+              <div className="privacy-note">
+                <ShieldCheck size={16} />
+                <span>
+                  Your access key is kept only in browser sessionStorage for this tab and sent via{" "}
+                  <code>X-Access-Key</code>.
+                </span>
               </div>
-            )}
+            </>
+          ) : (
+            <>
+              <span className="form-kicker">WELCOME BACK</span>
+              <h2>Connect to Upstox</h2>
+              <p className="form-intro">
+                Enter your Upstox API credentials and a fresh authorization code to unlock your scanner.
+              </p>
 
-            <button className="primary-button" type="submit" disabled={loading}>
-              {loading ? (
-                <>
-                  <span className="spinner" /> Connecting securely…
-                </>
-              ) : (
-                <>
-                  Connect account <ArrowRight size={17} />
-                </>
-              )}
-            </button>
-          </form>
+              <form className="login-form" onSubmit={onSubmit}>
+                <label htmlFor="api-key">API Key</label>
+                <div className="input-wrap">
+                  <Command size={17} />
+                  <input
+                    id="api-key"
+                    autoComplete="off"
+                    placeholder="Enter your Upstox API key"
+                    value={form.api_key}
+                    onChange={update("api_key")}
+                    required
+                  />
+                </div>
 
-          <div className="privacy-note">
-            <LockKeyhole size={16} />
-            <span>
-              Your access token stays on the local FastAPI backend and is never sent back to this
-              browser.
-            </span>
-          </div>
+                <label htmlFor="api-secret">API Secret</label>
+                <div className="input-wrap">
+                  <LockKeyhole size={17} />
+                  <input
+                    id="api-secret"
+                    type={showSecret ? "text" : "password"}
+                    autoComplete="new-password"
+                    placeholder="Enter your API secret"
+                    value={form.api_secret}
+                    onChange={update("api_secret")}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="visibility-toggle"
+                    onClick={() => setShowSecret((prev) => !prev)}
+                    aria-label={showSecret ? "Hide API secret" : "Show API secret"}
+                  >
+                    {showSecret ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
 
-          <div className="token-hint">
-            <span className="hint-bar" />
-            <span>
-              Request tokens are single-use.{" "}
-              <button
-                type="button"
-                className="inline-link-btn"
-                onClick={() => setGuideOpen(true)}
-              >
-                Need help generating a code?
-              </button>
-            </span>
-          </div>
+                <div className="label-line">
+                  <label htmlFor="request-token">Request Token</label>
+                  <span>{form.request_token ? "CAPTURED FROM REDIRECT" : "ONE-TIME CODE"}</span>
+                </div>
+                <div className="input-wrap">
+                  <ShieldCheck size={17} />
+                  <input
+                    id="request-token"
+                    autoComplete="off"
+                    placeholder="Paste the code from Upstox redirect"
+                    value={form.request_token}
+                    onChange={update("request_token")}
+                    required
+                  />
+                </div>
+
+                {error && (
+                  <div className="error-message" role="alert">
+                    {error}
+                  </div>
+                )}
+
+                <button className="primary-button" type="submit" disabled={loading}>
+                  {loading ? (
+                    <>
+                      <span className="spinner" /> Connecting securely…
+                    </>
+                  ) : (
+                    <>
+                      Connect account <ArrowRight size={17} />
+                    </>
+                  )}
+                </button>
+              </form>
+
+              <div className="privacy-note">
+                <LockKeyhole size={16} />
+                <span>
+                  Your Upstox access token stays on the backend server and is never sent back to
+                  this browser.
+                </span>
+              </div>
+
+              <div className="token-hint">
+                <span className="hint-bar" />
+                <span>
+                  Request tokens are single-use.{" "}
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={() => setGuideOpen(true)}
+                  >
+                    Need help generating a code?
+                  </button>
+                  {authRequired && onLockWorkspace && (
+                    <>
+                      {" · "}
+                      <button
+                        type="button"
+                        className="inline-link-btn"
+                        onClick={onLockWorkspace}
+                      >
+                        Lock workspace key
+                      </button>
+                    </>
+                  )}
+                </span>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="panel-footer">
           <span>© 2026 NORTHSTAR SCANNER</span>
           <span>
-            LOCAL DEVELOPMENT <span className="live-dot" />
+            {authRequired ? "PROTECTED DEPLOYMENT" : "LIVE WORKSPACE"}{" "}
+            <span className="live-dot" />
           </span>
         </div>
       </section>
@@ -229,6 +330,7 @@ export function LoginScreen({ form, setForm, onSubmit, loading, error }) {
         onClose={() => setGuideOpen(false)}
         apiKey={form.api_key}
         mode="login"
+        redirectUri={redirectUri}
       />
     </main>
   );

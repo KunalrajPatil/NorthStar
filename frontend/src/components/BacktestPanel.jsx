@@ -18,7 +18,9 @@ import {
   X,
 } from "lucide-react";
 
-const API_ROOT = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import { NumericInput } from "./NumericInput";
+import { apiFetch } from "../utils/api";
+import { exportObjectsToCsv } from "../utils/csv";
 
 const STRATEGY_MODES = [
   {
@@ -118,11 +120,6 @@ function formatSignedINR(value) {
   })}`;
 }
 
-function csvEscape(value) {
-  const str = String(value ?? "");
-  return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
-}
-
 function SortButton({ label, columnKey, sortConfig, onSort, alignRight = false }) {
   const isActive = sortConfig.key === columnKey;
   const Icon = !isActive
@@ -183,8 +180,9 @@ function EquityCurveChart({ equityCurve, initialCapital }) {
     equityCurve.length - 1
   ).toFixed(1)},${(padTop + plotH).toFixed(1)}`;
 
-  const activePoint = hoverIdx !== null ? equityCurve[hoverIdx] : equityCurve[equityCurve.length - 1];
-  const activeX = hoverIdx !== null ? toX(hoverIdx) : toX(equityCurve.length - 1);
+  const safeIdx = hoverIdx !== null ? Math.min(hoverIdx, equityCurve.length - 1) : equityCurve.length - 1;
+  const activePoint = equityCurve[safeIdx];
+  const activeX = toX(safeIdx);
   const activeY = toY(Number(activePoint.total_equity));
 
   function handleMouseMove(event) {
@@ -312,6 +310,42 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
 
   async function runBacktest(event) {
     event.preventDefault();
+    const numericFields = [
+      params.years,
+      params.maxStocks,
+      params.initialCapital,
+      params.positionPct,
+      params.feePct,
+      params.rsiLength,
+      params.rsiMin,
+      params.rsiMax,
+      params.fastLength,
+      params.slowLength,
+      params.goldenCrossBars,
+      params.resistanceYears,
+      params.retestWindow,
+      params.retestTolerance,
+      params.atrMultiplier,
+      params.min2YReturn,
+      params.max2YReturn,
+      params.min5YReturn,
+      params.max5YReturn,
+      params.volumeMultiple,
+      params.utKeyValue,
+      params.utAtrPeriod,
+    ];
+    if (numericFields.some((val) => val === "" || !Number.isFinite(Number(val)))) {
+      setError("Please fill in all numeric parameters with valid numbers.");
+      return;
+    }
+    if (params.years < 0.5 || params.years > 5) {
+      setError("Backtest Period must be between 0.5 and 5 years.");
+      return;
+    }
+    if (params.utKeyValue < 0.1 || params.utKeyValue > 20 || params.utAtrPeriod < 1 || params.utAtrPeriod > 100) {
+      setError("UT Key Value must be 0.1–20 and UT ATR Period must be 1–100.");
+      return;
+    }
     if (params.fastLength >= params.slowLength) {
       setError("50 DMA (Fast) length must be smaller than 200 DMA (Slow) length.");
       return;
@@ -357,7 +391,7 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
         refresh_cache: String(params.refreshCache),
       });
 
-      const response = await fetch(`${API_ROOT}/api/backtest/sleeping-stock?${query}`);
+      const response = await apiFetch(`/api/backtest/sleeping-stock?${query}`);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(
@@ -438,19 +472,7 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
   function exportCsv() {
     if (!result) return;
     const rows = resultView === "trades" ? filteredTrades : filteredStocks;
-    if (!rows.length) return;
-    const headers = Object.keys(rows[0]);
-    const csvLines = [
-      headers.join(","),
-      ...rows.map((row) => headers.map((h) => csvEscape(row[h])).join(",")),
-    ];
-    const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `sleeping_backtest_${resultView}_${summary?.start_date || "run"}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
+    exportObjectsToCsv(rows, `sleeping_backtest_${resultView}_${summary?.start_date || "run"}.csv`);
   }
 
   const usesUtBot = params.strategyMode === "ut_bot" || params.strategyMode === "sleeping_ut_bot";
@@ -516,13 +538,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
             <label className="signal-input">
               <span>Backtest Period</span>
               <div>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={0.5}
-                  max={5}
+                <NumericInput
                   value={params.years}
-                  onChange={(e) => updateParam("years", Number(e.target.value) || 2)}
+                  fallback={2}
+                  onChange={(val) => updateParam("years", val)}
                 />
                 <small>yrs</small>
               </div>
@@ -531,13 +550,12 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
             <label className="signal-input">
               <span>Max Stocks</span>
               <div>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
+                <NumericInput
+                  integer
                   value={params.maxStocks}
+                  fallback={100}
                   disabled={Boolean(params.symbols.trim())}
-                  onChange={(e) => updateParam("maxStocks", Number(e.target.value) || 100)}
+                  onChange={(val) => updateParam("maxStocks", val)}
                 />
                 <small>NSE</small>
               </div>
@@ -546,12 +564,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
             <label className="signal-input">
               <span>Initial Capital</span>
               <div>
-                <input
-                  type="number"
-                  min={1000}
-                  step={10000}
+                <NumericInput
                   value={params.initialCapital}
-                  onChange={(e) => updateParam("initialCapital", Number(e.target.value) || 100000)}
+                  fallback={100000}
+                  onChange={(val) => updateParam("initialCapital", val)}
                 />
                 <small>INR</small>
               </div>
@@ -560,13 +576,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
             <label className="signal-input">
               <span>Allocation / Trade</span>
               <div>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  step={1}
+                <NumericInput
                   value={params.positionPct}
-                  onChange={(e) => updateParam("positionPct", Number(e.target.value) || 10)}
+                  fallback={10}
+                  onChange={(val) => updateParam("positionPct", val)}
                 />
                 <small>% eq</small>
               </div>
@@ -575,13 +588,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
             <label className="signal-input">
               <span>One-Way Fee / Slippage</span>
               <div>
-                <input
-                  type="number"
-                  min={0}
-                  max={5}
-                  step={0.05}
+                <NumericInput
                   value={params.feePct}
-                  onChange={(e) => updateParam("feePct", Number(e.target.value) || 0)}
+                  fallback={0}
+                  onChange={(val) => updateParam("feePct", val)}
                 />
                 <small>%</small>
               </div>
@@ -591,22 +601,18 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>RSI Band</span>
                 <div className="dual-input-row">
-                  <input
-                    type="number"
-                    min={1}
-                    max={99}
+                  <NumericInput
                     value={params.rsiMin}
-                    onChange={(e) => updateParam("rsiMin", Number(e.target.value))}
-                    aria-label="Minimum RSI"
+                    fallback={65}
+                    onChange={(val) => updateParam("rsiMin", val)}
+                    ariaLabel="Minimum RSI"
                   />
                   <small>to</small>
-                  <input
-                    type="number"
-                    min={1}
-                    max={99}
+                  <NumericInput
                     value={params.rsiMax}
-                    onChange={(e) => updateParam("rsiMax", Number(e.target.value))}
-                    aria-label="Maximum RSI"
+                    fallback={70}
+                    onChange={(val) => updateParam("rsiMax", val)}
+                    ariaLabel="Maximum RSI"
                   />
                 </div>
               </label>
@@ -618,13 +624,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>UT Key Value (a · Sensitivity)</span>
                 <div>
-                  <input
-                    type="number"
-                    min={0.1}
-                    max={20}
-                    step={0.1}
+                  <NumericInput
                     value={params.utKeyValue}
-                    onChange={(e) => updateParam("utKeyValue", Number(e.target.value) || 1)}
+                    fallback={1}
+                    onChange={(val) => updateParam("utKeyValue", val)}
                   />
                   <small>sens</small>
                 </div>
@@ -633,12 +636,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>UT ATR Period (c)</span>
                 <div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
+                  <NumericInput
+                    integer
                     value={params.utAtrPeriod}
-                    onChange={(e) => updateParam("utAtrPeriod", Number(e.target.value) || 10)}
+                    fallback={10}
+                    onChange={(val) => updateParam("utAtrPeriod", val)}
                   />
                   <small>bars</small>
                 </div>
@@ -662,12 +664,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>RSI Length</span>
                 <div>
-                  <input
-                    type="number"
-                    min={2}
-                    max={100}
+                  <NumericInput
+                    integer
                     value={params.rsiLength}
-                    onChange={(e) => updateParam("rsiLength", Number(e.target.value) || 14)}
+                    fallback={14}
+                    onChange={(val) => updateParam("rsiLength", val)}
                   />
                   <small>bars</small>
                 </div>
@@ -676,12 +677,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>50 DMA (Fast)</span>
                 <div>
-                  <input
-                    type="number"
-                    min={5}
-                    max={200}
+                  <NumericInput
+                    integer
                     value={params.fastLength}
-                    onChange={(e) => updateParam("fastLength", Number(e.target.value) || 50)}
+                    fallback={50}
+                    onChange={(val) => updateParam("fastLength", val)}
                   />
                   <small>DMA</small>
                 </div>
@@ -690,12 +690,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>200 DMA (Slow)</span>
                 <div>
-                  <input
-                    type="number"
-                    min={10}
-                    max={400}
+                  <NumericInput
+                    integer
                     value={params.slowLength}
-                    onChange={(e) => updateParam("slowLength", Number(e.target.value) || 200)}
+                    fallback={200}
+                    onChange={(val) => updateParam("slowLength", val)}
                   />
                   <small>DMA</small>
                 </div>
@@ -704,12 +703,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>Golden Cross Window</span>
                 <div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={300}
+                  <NumericInput
+                    integer
                     value={params.goldenCrossBars}
-                    onChange={(e) => updateParam("goldenCrossBars", Number(e.target.value) || 60)}
+                    fallback={60}
+                    onChange={(val) => updateParam("goldenCrossBars", val)}
                   />
                   <small>bars</small>
                 </div>
@@ -718,12 +716,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>Resistance Lookback</span>
                 <div>
-                  <input
-                    type="number"
-                    min={2}
-                    max={5}
+                  <NumericInput
+                    integer
                     value={params.resistanceYears}
-                    onChange={(e) => updateParam("resistanceYears", Number(e.target.value) || 3)}
+                    fallback={3}
+                    onChange={(val) => updateParam("resistanceYears", val)}
                   />
                   <small>yrs</small>
                 </div>
@@ -732,12 +729,11 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>Retest Window</span>
                 <div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={120}
+                  <NumericInput
+                    integer
                     value={params.retestWindow}
-                    onChange={(e) => updateParam("retestWindow", Number(e.target.value) || 20)}
+                    fallback={20}
+                    onChange={(val) => updateParam("retestWindow", val)}
                   />
                   <small>days</small>
                 </div>
@@ -746,13 +742,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>Retest Tolerance</span>
                 <div>
-                  <input
-                    type="number"
-                    min={0.1}
-                    max={20}
-                    step={0.1}
+                  <NumericInput
                     value={params.retestTolerance}
-                    onChange={(e) => updateParam("retestTolerance", Number(e.target.value) || 2.0)}
+                    fallback={2.0}
+                    onChange={(val) => updateParam("retestTolerance", val)}
                   />
                   <small>%</small>
                 </div>
@@ -761,13 +754,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>ATR Stop Multiplier</span>
                 <div>
-                  <input
-                    type="number"
-                    min={0.5}
-                    max={10}
-                    step={0.1}
+                  <NumericInput
                     value={params.atrMultiplier}
-                    onChange={(e) => updateParam("atrMultiplier", Number(e.target.value) || 2.0)}
+                    fallback={2.0}
+                    onChange={(val) => updateParam("atrMultiplier", val)}
                   />
                   <small>x</small>
                 </div>
@@ -776,13 +766,10 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>Breakout Volume</span>
                 <div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    step={0.1}
+                  <NumericInput
                     value={params.volumeMultiple}
-                    onChange={(e) => updateParam("volumeMultiple", Number(e.target.value) || 1.5)}
+                    fallback={1.5}
+                    onChange={(val) => updateParam("volumeMultiple", val)}
                   />
                   <small>x 20D</small>
                 </div>
@@ -791,16 +778,18 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>2Y Return Range (%)</span>
                 <div className="dual-input-row">
-                  <input
-                    type="number"
+                  <NumericInput
+                    allowNegative
                     value={params.min2YReturn}
-                    onChange={(e) => updateParam("min2YReturn", Number(e.target.value))}
+                    fallback={-40}
+                    onChange={(val) => updateParam("min2YReturn", val)}
                   />
                   <small>to</small>
-                  <input
-                    type="number"
+                  <NumericInput
+                    allowNegative
                     value={params.max2YReturn}
-                    onChange={(e) => updateParam("max2YReturn", Number(e.target.value))}
+                    fallback={50}
+                    onChange={(val) => updateParam("max2YReturn", val)}
                   />
                 </div>
               </label>
@@ -808,16 +797,18 @@ export function BacktestPanel({ backtestState, onBacktestUpdate }) {
               <label className="signal-input">
                 <span>5Y Return Range (%)</span>
                 <div className="dual-input-row">
-                  <input
-                    type="number"
+                  <NumericInput
+                    allowNegative
                     value={params.min5YReturn}
-                    onChange={(e) => updateParam("min5YReturn", Number(e.target.value))}
+                    fallback={-50}
+                    onChange={(val) => updateParam("min5YReturn", val)}
                   />
                   <small>to</small>
-                  <input
-                    type="number"
+                  <NumericInput
+                    allowNegative
                     value={params.max5YReturn}
-                    onChange={(e) => updateParam("max5YReturn", Number(e.target.value))}
+                    fallback={100}
+                    onChange={(val) => updateParam("max5YReturn", val)}
                   />
                 </div>
               </label>

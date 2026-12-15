@@ -312,7 +312,7 @@ def step_tsl_bar(
         })
 
     # 3. Stepped Trailing SL update for ongoing positions (applies from next bar onward).
-    if not entered_this_bar and tracker.side == 1 and tracker.entry_price is not None:
+    if config.trail_step_pts > 0 and not entered_this_bar and tracker.side == 1 and tracker.entry_price is not None:
         favorable_pts = max(0.0, high_p - tracker.entry_price)
         steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
         if steps_earned > tracker.applied_steps:
@@ -329,7 +329,7 @@ def step_tsl_bar(
                 "price": round(tracker.active_sl, 2),
                 "details": f"Step +{tracker.applied_steps} | New SL {tracker.active_sl:.2f}",
             })
-    elif not entered_this_bar and tracker.side == -1 and tracker.entry_price is not None:
+    elif config.trail_step_pts > 0 and not entered_this_bar and tracker.side == -1 and tracker.entry_price is not None:
         favorable_pts = max(0.0, tracker.entry_price - low_p)
         steps_earned = int(math.floor(favorable_pts / config.trail_step_pts))
         if steps_earned > tracker.applied_steps:

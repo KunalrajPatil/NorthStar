@@ -13,7 +13,8 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.ut_bot_tsl_paper import UtBotPaperEngine, is_nse_market_open  # noqa: E402
+from app.sleeping_stock_strategy import _safe_cache_path  # noqa: E402
+from app.ut_bot_tsl_paper import UtBotPaperEngine, _config_from_dict, is_nse_market_open  # noqa: E402
 from app.ut_bot_tsl_strategy import (  # noqa: E402
     UtBotTslConfig,
     evaluate_ut_bot_tsl_portfolio,
@@ -172,6 +173,22 @@ class UtBotTslStrategyTests(unittest.TestCase):
                 replay_unprocessed=True,
             )
             self.assertGreaterEqual(snap_replay["summary"]["closed_trades"], 1)
+
+    def test_security_path_traversal_and_zero_step_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir)
+            for bad in ("../secret", "A/B", "A\\B", "", ".."):
+                with self.assertRaises(ValueError):
+                    _safe_cache_path(cache_dir, bad)
+            safe = _safe_cache_path(cache_dir, "M&M")
+            self.assertEqual(safe.parent, cache_dir.resolve())
+
+        # Zero / negative config values from tampered state must clamp cleanly without ZeroDivisionError.
+        clamped = _config_from_dict({"trail_step_pts": 0, "qty": 0, "atr_period": 0, "key_value": -1})
+        self.assertGreater(clamped.trail_step_pts, 0)
+        self.assertGreaterEqual(clamped.qty, 1)
+        self.assertGreaterEqual(clamped.atr_period, 1)
+        self.assertGreater(clamped.key_value, 0)
 
 
 if __name__ == "__main__":

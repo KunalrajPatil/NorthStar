@@ -1,9 +1,18 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Brand } from "./components/Brand";
 import { Dashboard } from "./components/Dashboard";
 import { LoginScreen } from "./components/LoginScreen";
+import { apiFetch, getAccessKey, setAccessKey } from "./utils/api";
 
-const API_ROOT = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+function readInitialOAuthCode() {
+  if (typeof window === "undefined") return "";
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get("code") || "").trim();
+  } catch {
+    return "";
+  }
+}
 
 const INITIAL_SCAN_STATE = {
   params: {
@@ -98,9 +107,17 @@ const INITIAL_TSL_STATE = {
 function App() {
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [workspaceUnlocked, setWorkspaceUnlocked] = useState(true);
+  const [redirectUri, setRedirectUri] = useState("http://localhost:8000/callback");
   const [activeTab, setActiveTab] = useState("overview");
-  const [form, setForm] = useState({ api_key: "", api_secret: "", request_token: "" });
+  const [form, setForm] = useState(() => ({
+    api_key: "",
+    api_secret: "",
+    request_token: readInitialOAuthCode(),
+  }));
   const [loading, setLoading] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
   const [profileLoading, setProfileLoading] = useState(false);
   const [error, setError] = useState("");
   const [scanState, setScanState] = useState(INITIAL_SCAN_STATE);
@@ -108,29 +125,134 @@ function App() {
   const [backtestState, setBacktestState] = useState(INITIAL_BACKTEST_STATE);
   const [tslState, setTslState] = useState(INITIAL_TSL_STATE);
 
-  useEffect(() => {
-    loadProfile(true);
-  }, []);
-
-  async function loadProfile(silent = false) {
+  const loadProfile = useCallback(async (silent = false) => {
     if (!silent) setProfileLoading(true);
     try {
-      const response = await fetch(`${API_ROOT}/api/profile`);
+      const response = await apiFetch("/api/profile");
       if (!response.ok) {
-        if (response.status === 401) setProfile(null);
+        let detail = "";
+        try {
+          const payload = await response.json();
+          detail = String(payload?.detail || "");
+        } catch {
+          detail = "";
+        }
+        if (response.status === 401) {
+          setProfile(null);
+          if (detail.toLowerCase().includes("workspace access key")) {
+            setAuthRequired(true);
+            setAccessKey("");
+            setWorkspaceUnlocked(false);
+          }
+        }
         if (!silent && response.status !== 401) {
-          throw new Error("Could not load your Upstox profile.");
+          throw new Error(detail || "Could not load your Upstox profile.");
         }
         return;
       }
       setProfile(await response.json());
       setError("");
     } catch (err) {
-      if (!silent) setError(err.message || "Could not connect to the local backend.");
+      if (!silent) setError(err.message || "Could not connect to the backend.");
     } finally {
       setProfileLoading(false);
       setInitializing(false);
     }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (typeof window !== "undefined" && window.location.search) {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("code") || params.has("error")) {
+        const cleanPath = window.location.pathname === "/callback" ? "/" : window.location.pathname;
+        window.history.replaceState({}, document.title, cleanPath || "/");
+      }
+    }
+
+    async function bootstrap() {
+      try {
+        const healthResp = await apiFetch("/api/health");
+        if (!active) return;
+        let requiresAuth = false;
+        if (healthResp.ok) {
+          const healthData = await healthResp.json();
+          if (!active) return;
+          requiresAuth = Boolean(healthData.auth_required);
+          setAuthRequired(requiresAuth);
+          if (healthData.redirect_uri) {
+            setRedirectUri(healthData.redirect_uri);
+          }
+        }
+
+        if (requiresAuth) {
+          const savedKey = getAccessKey();
+          if (!savedKey) {
+            setWorkspaceUnlocked(false);
+            setProfile(null);
+            setInitializing(false);
+            return;
+          }
+          const verifyResp = await apiFetch("/api/auth/verify");
+          if (!active) return;
+          if (!verifyResp.ok) {
+            setAccessKey("");
+            setWorkspaceUnlocked(false);
+            setProfile(null);
+            setInitializing(false);
+            return;
+          }
+          setWorkspaceUnlocked(true);
+        } else {
+          setWorkspaceUnlocked(true);
+        }
+
+        await loadProfile(true);
+      } catch {
+        if (!active) return;
+        setProfileLoading(false);
+        setInitializing(false);
+      }
+    }
+
+    bootstrap();
+    return () => {
+      active = false;
+    };
+  }, [loadProfile]);
+
+  async function handleUnlockAccessKey(rawKey) {
+    const trimmed = String(rawKey || "").trim();
+    if (!trimmed) {
+      setError("Enter the workspace access key (APP_ACCESS_KEY).");
+      return false;
+    }
+    setUnlocking(true);
+    setError("");
+    setAccessKey(trimmed);
+    try {
+      const verifyResp = await apiFetch("/api/auth/verify");
+      if (!verifyResp.ok) {
+        setAccessKey("");
+        setWorkspaceUnlocked(false);
+        setError("Invalid workspace access key. Check APP_ACCESS_KEY and try again.");
+        return false;
+      }
+      setWorkspaceUnlocked(true);
+      await loadProfile(true);
+      return true;
+    } catch (err) {
+      setError(err.message || "Could not verify workspace access key with the backend.");
+      return false;
+    } finally {
+      setUnlocking(false);
+    }
+  }
+
+  function handleLockWorkspace() {
+    setAccessKey("");
+    setWorkspaceUnlocked(false);
+    setError("");
   }
 
   async function handleLogin(event) {
@@ -138,20 +260,25 @@ function App() {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(`${API_ROOT}/api/login`, {
+      const response = await apiFetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(form),
       });
       const data = await response.json();
       if (!response.ok) {
+        if (response.status === 401 && String(data.detail || "").toLowerCase().includes("workspace access key")) {
+          setAuthRequired(true);
+          setAccessKey("");
+          setWorkspaceUnlocked(false);
+        }
         throw new Error(data.detail || "Login failed. Check your details and try again.");
       }
       setProfile(data);
       setForm({ api_key: "", api_secret: "", request_token: "" });
       setActiveTab("overview");
     } catch (err) {
-      setError(err.message || "Could not connect to the local backend.");
+      setError(err.message || "Could not connect to the backend.");
     } finally {
       setLoading(false);
     }
@@ -159,7 +286,7 @@ function App() {
 
   async function handleLogout() {
     try {
-      await fetch(`${API_ROOT}/api/logout`, { method: "POST" });
+      await apiFetch("/api/logout", { method: "POST" });
     } finally {
       setProfile(null);
       setScanState(INITIAL_SCAN_STATE);
@@ -187,6 +314,12 @@ function App() {
           onSubmit={handleLogin}
           loading={loading}
           error={error}
+          authRequired={authRequired}
+          workspaceUnlocked={workspaceUnlocked}
+          onUnlockWorkspace={handleUnlockAccessKey}
+          onLockWorkspace={handleLockWorkspace}
+          unlocking={unlocking}
+          redirectUri={redirectUri}
         />
       ) : (
         <Dashboard
@@ -196,6 +329,7 @@ function App() {
           onLogout={handleLogout}
           onRefresh={() => loadProfile(false)}
           loading={profileLoading}
+          redirectUri={redirectUri}
           scanState={scanState}
           onScanUpdate={setScanState}
           liveState={liveState}

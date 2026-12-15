@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 import gzip
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -94,7 +95,13 @@ def resolve_access_token(explicit_token: str | None) -> str:
         api_key, api_secret, redirect_uri = load_credentials()
         token = get_access_token(api_key, api_secret, redirect_uri)
         SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SESSION_FILE.write_text(json.dumps({"access_token": token}), encoding="utf-8")
+        tmp = SESSION_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"access_token": token}), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(SESSION_FILE)
         return token
 
     raise RuntimeError(

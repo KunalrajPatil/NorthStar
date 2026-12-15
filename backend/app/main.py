@@ -2,6 +2,8 @@
 
 from contextlib import asynccontextmanager
 import gzip
+import hmac
+import html
 import io
 import json
 import os
@@ -15,8 +17,10 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app.sleeping_stock_strategy import (
@@ -27,16 +31,19 @@ from app.sleeping_stock_strategy import (
     compute_warmup_start,
     run_sleeping_backtest_pipeline,
 )
+from app.storage import StorageBackend
 from app.ut_bot_strategy import evaluate_ut_bot_strategy
 from app.ut_bot_tsl_paper import UtBotPaperEngine
 from app.ut_bot_tsl_strategy import UtBotTslConfig, evaluate_ut_bot_tsl_portfolio
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = APP_DIR.parent
 SESSION_FILE = APP_DIR / ".data" / "upstox_session.json"
 DAILY_CACHE_DIR = APP_DIR / ".data" / "daily_cache"
 PAPER_STATE_FILE = APP_DIR / ".data" / "paper_trading_ut_tsl.json"
-PAPER_ENGINE = UtBotPaperEngine(PAPER_STATE_FILE)
+STORAGE = StorageBackend(APP_DIR / ".data")
+PAPER_ENGINE = UtBotPaperEngine(PAPER_STATE_FILE, storage=STORAGE)
 PAPER_STOP_EVENT = threading.Event()
 TOKEN_URL = "https://api.upstox.com/v2/login/authorization/token"
 PROFILE_URL = "https://api.upstox.com/v2/user/profile"
@@ -44,9 +51,39 @@ NIFTY100_CSV_URL = "https://nsearchives.nseindia.com/content/indices/ind_nifty10
 UPSTOX_INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
 UPSTOX_HISTORICAL_URL = "https://api.upstox.com/v3/historical-candle"
 UPSTOX_INTRADAY_URL = "https://api.upstox.com/v3/historical-candle/intraday"
-REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback")
+REDIRECT_URI = os.getenv("UPSTOX_REDIRECT_URI", "http://localhost:8000/callback").strip()
+APP_ACCESS_KEY = os.getenv("APP_ACCESS_KEY", "").strip()
+CRON_SECRET = os.getenv("CRON_SECRET", "").strip()
+SERVE_STATIC_FRONTEND = os.getenv("SERVE_STATIC_FRONTEND", "").strip().lower() in ("1", "true", "yes")
+
+
+def _parse_allowed_origins() -> list[str]:
+    defaults = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    extra_raw = ",".join(
+        part for part in (os.getenv("FRONTEND_ORIGINS", ""), os.getenv("FRONTEND_ORIGIN", "")) if part
+    )
+    extras = [origin.strip().rstrip("/") for origin in extra_raw.split(",") if origin.strip()]
+    return list(dict.fromkeys(defaults + extras))
+
+
+ALLOWED_ORIGINS = _parse_allowed_origins()
 INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None}
+NIFTY100_CACHE: dict[str, Any] = {"loaded_at": None, "frame": None}
 HIST_MINUTE_CACHE: dict[tuple[str, int, str], list[list[Any]]] = {}
+CACHE_LOCK = threading.RLock()
+PAPER_TICK_LOCK = threading.Lock()
+
+
+def require_workspace_access(request: Request) -> None:
+    """Enforce APP_ACCESS_KEY when configured for public/cloud deployment."""
+    if not APP_ACCESS_KEY:
+        return
+    provided = request.headers.get("X-Access-Key", "").strip()
+    if not provided or not hmac.compare_digest(provided, APP_ACCESS_KEY):
+        raise HTTPException(
+            status_code=401,
+            detail="Workspace access key required. Enter the APP_ACCESS_KEY to unlock this server.",
+        )
 
 
 def _paper_worker_loop() -> None:
@@ -55,6 +92,10 @@ def _paper_worker_loop() -> None:
         try:
             snap = PAPER_ENGINE.get_snapshot()
             if snap["enabled"]:
+                if not load_access_token():
+                    if not snap.get("last_error"):
+                        PAPER_ENGINE.set_error("Upstox session missing or expired. Log in to resume paper ticks.")
+                    continue
                 run_paper_tick(replay_unprocessed=False, raise_on_auth=False)
         except Exception as exc:  # pragma: no cover - defensive worker guard
             PAPER_ENGINE.set_error(str(exc))
@@ -62,6 +103,7 @@ def _paper_worker_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    STORAGE.ensure_schema()
     PAPER_STOP_EVENT.clear()
     worker = threading.Thread(target=_paper_worker_loop, name="ut-bot-paper-worker", daemon=True)
     worker.start()
@@ -75,11 +117,20 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Nifty Scanner API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Access-Key"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 class LoginRequest(BaseModel):
@@ -95,28 +146,45 @@ class UserProfile(BaseModel):
     exchanges: list[str]
 
 
+SESSION_STORAGE_KEY = "upstox_session"
+
+
+def clear_session() -> None:
+    """Remove persisted Upstox access token from DB and legacy local file."""
+    STORAGE.delete_key(SESSION_STORAGE_KEY)
+    SESSION_FILE.unlink(missing_ok=True)
+
+
 def save_session(access_token: str, expires_at: Any = None) -> None:
-    """Persist the token locally so backend reloads do not require login."""
-    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary_file = SESSION_FILE.with_suffix(".tmp")
-    temporary_file.write_text(
-        json.dumps({"access_token": access_token, "expires_at": expires_at}),
-        encoding="utf-8",
-    )
-    try:
-        os.chmod(temporary_file, 0o600)
-    except OSError:
-        pass  # Windows uses filesystem ACLs rather than POSIX file modes.
-    temporary_file.replace(SESSION_FILE)
+    """Persist the token in DB (and local file when not Postgres) so reloads do not require login."""
+    payload = {"access_token": access_token, "expires_at": expires_at}
+    STORAGE.set_json(SESSION_STORAGE_KEY, payload)
+    if not STORAGE.is_postgres:
+        SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary_file = SESSION_FILE.with_suffix(".tmp")
+        temporary_file.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            os.chmod(temporary_file, 0o600)
+        except OSError:
+            pass  # Windows uses filesystem ACLs rather than POSIX file modes.
+        temporary_file.replace(SESSION_FILE)
 
 
 def load_access_token() -> str | None:
+    stored = STORAGE.get_json(SESSION_STORAGE_KEY)
+    if isinstance(stored, dict):
+        token = stored.get("access_token")
+        if isinstance(token, str) and token:
+            return token
     if not SESSION_FILE.exists():
         return None
     try:
-        stored = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
-        token = stored.get("access_token")
-        return token if isinstance(token, str) and token else None
+        file_data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        token = file_data.get("access_token")
+        if isinstance(token, str) and token:
+            STORAGE.set_json(SESSION_STORAGE_KEY, file_data)
+            return token
+        return None
     except (OSError, json.JSONDecodeError):
         return None
 
@@ -135,7 +203,7 @@ def fetch_profile(access_token: str) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail="Could not reach Upstox profile service.") from exc
 
     if response.status_code in (401, 403):
-        SESSION_FILE.unlink(missing_ok=True)
+        clear_session()
         raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
     if not response.ok:
         raise HTTPException(status_code=502, detail="Upstox could not load the user profile.")
@@ -157,12 +225,58 @@ def public_profile(data: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "auth_required": bool(APP_ACCESS_KEY),
+        "redirect_uri": REDIRECT_URI,
+        "database": "postgres" if STORAGE.is_postgres else "sqlite",
+    }
+
+
+@app.get("/api/auth/verify")
+def verify_workspace_access(_: None = Depends(require_workspace_access)) -> dict[str, bool]:
+    return {"authorized": True}
+
+
+@app.get("/callback", response_class=HTMLResponse)
+def upstox_callback(code: str = "", error: str = "") -> HTMLResponse:
+    """Friendly fallback page when UPSTOX_REDIRECT_URI points directly to the backend /callback."""
+    if error:
+        safe_err = html.escape(error)
+        return HTMLResponse(
+            f"<html><body style='font-family:sans-serif;background:#0e1523;color:#e5edf7;padding:32px;'>"
+            f"<h2>Upstox authorization was not completed</h2><p>Error: {safe_err}</p></body></html>",
+            status_code=400,
+        )
+    safe_code = html.escape(code)
+    external_origin = next(
+        (o for o in ALLOWED_ORIGINS if not o.startswith("http://localhost") and not o.startswith("http://127.0.0.1")),
+        "",
+    )
+    if SERVE_STATIC_FRONTEND and not external_origin:
+        redirect_href = f"/?code={quote(code)}" if code else ""
+    else:
+        front_target = external_origin or (ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "")
+        redirect_href = f"{html.escape(front_target)}/?code={quote(code)}" if front_target and code else ""
+    redirect_link = (
+        f"<p><a href='{redirect_href}' "
+        f"style='color:#5ce0b8;'>Return to Northstar Dashboard with code</a></p>"
+        if redirect_href
+        else ""
+    )
+    return HTMLResponse(
+        "<html><body style='font-family:sans-serif;background:#0e1523;color:#e5edf7;padding:32px;'>"
+        "<h2>Upstox Request Token Received</h2>"
+        f"<p>Copy this one-time code into the Northstar login screen:</p>"
+        f"<pre style='background:#162033;padding:12px 16px;border-radius:8px;color:#5ce0b8;font-size:15px;'>"
+        f"{safe_code or 'No code query parameter present.'}</pre>"
+        f"{redirect_link}</body></html>"
+    )
 
 
 @app.post("/api/login", response_model=UserProfile)
-def login(credentials: LoginRequest) -> dict[str, Any]:
+def login(credentials: LoginRequest, _: None = Depends(require_workspace_access)) -> dict[str, Any]:
     """Exchange the one-time Upstox authorization code; keep the token server-side."""
     try:
         response = requests.post(
@@ -203,7 +317,7 @@ def login(credentials: LoginRequest) -> dict[str, Any]:
 
 
 @app.get("/api/profile", response_model=UserProfile)
-def profile() -> dict[str, Any]:
+def profile(_: None = Depends(require_workspace_access)) -> dict[str, Any]:
     access_token = load_access_token()
     if not access_token:
         raise HTTPException(status_code=401, detail="Please log in to Upstox first.")
@@ -211,7 +325,13 @@ def profile() -> dict[str, Any]:
 
 
 def get_nifty100_constituents() -> pd.DataFrame:
-    """Download the current Nifty 100 symbols and company names from NSE."""
+    """Download the current Nifty 100 symbols and company names from NSE (cached 6h)."""
+    with CACHE_LOCK:
+        cached_at = NIFTY100_CACHE["loaded_at"]
+        cached_frame = NIFTY100_CACHE["frame"]
+        if cached_at and cached_frame is not None and datetime.now() - cached_at < timedelta(hours=6):
+            return cached_frame.copy()
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
         "Accept": "text/csv,*/*",
@@ -236,14 +356,18 @@ def get_nifty100_constituents() -> pd.DataFrame:
     frame.columns = ["ticker", "company"]
     frame["ticker"] = frame["ticker"].astype(str).str.strip().str.upper()
     frame["company"] = frame["company"].astype(str).str.strip()
-    return frame.drop_duplicates("ticker").reset_index(drop=True)
+    result = frame.drop_duplicates("ticker").reset_index(drop=True)
+    with CACHE_LOCK:
+        NIFTY100_CACHE.update({"loaded_at": datetime.now(), "frame": result})
+    return result.copy()
 
 
 def get_upstox_instruments() -> dict[str, str]:
     """Load Upstox instrument keys, caching the daily instrument master in memory."""
-    cached_at = INSTRUMENTS_CACHE["loaded_at"]
-    if cached_at and datetime.now() - cached_at < timedelta(hours=6):
-        return INSTRUMENTS_CACHE["rows"]
+    with CACHE_LOCK:
+        cached_at = INSTRUMENTS_CACHE["loaded_at"]
+        if cached_at and datetime.now() - cached_at < timedelta(hours=6):
+            return dict(INSTRUMENTS_CACHE["rows"])
     try:
         response = requests.get(UPSTOX_INSTRUMENTS_URL, timeout=60)
         response.raise_for_status()
@@ -258,8 +382,9 @@ def get_upstox_instruments() -> dict[str, str]:
         and item.get("trading_symbol")
         and item.get("instrument_key")
     }
-    INSTRUMENTS_CACHE.update({"loaded_at": datetime.now(), "rows": mapping})
-    return mapping
+    with CACHE_LOCK:
+        INSTRUMENTS_CACHE.update({"loaded_at": datetime.now(), "rows": mapping})
+    return dict(mapping)
 
 
 def scan_one_stock(
@@ -333,6 +458,7 @@ def signals(
     long_sma: int = Query(default=30, ge=3, le=200),
     lookback_days: int = Query(default=180, ge=1, le=3050),
     max_stocks: int = Query(default=100, ge=1, le=100),
+    _: None = Depends(require_workspace_access),
 ) -> dict[str, Any]:
     """Scan current Nifty 100 membership using the stored Upstox market-data token."""
     if short_sma >= long_sma:
@@ -369,8 +495,9 @@ def signals(
                 row = future.result()
                 if row:
                     results.append(row)
-    except HTTPException:
-        SESSION_FILE.unlink(missing_ok=True)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            clear_session()
         raise
     results.sort(key=lambda row: (row["crossover_date"], row["ticker"]), reverse=True)
     for rank, row in enumerate(results, start=1):
@@ -394,7 +521,8 @@ def fetch_minute_candles(
     """Combine cached prior-day minute candles with today's live intraday candles."""
     today_iso = today_date.isoformat()
     cache_key = (instrument_key, interval, today_iso)
-    historical_candles = HIST_MINUTE_CACHE.get(cache_key)
+    with CACHE_LOCK:
+        historical_candles = HIST_MINUTE_CACHE.get(cache_key)
 
     if historical_candles is None:
         end_date = today_date - timedelta(days=1)
@@ -418,7 +546,11 @@ def fetch_minute_candles(
         if hist_resp is not None and hist_resp.ok:
             try:
                 historical_candles = hist_resp.json().get("data", {}).get("candles", []) or []
-                HIST_MINUTE_CACHE[cache_key] = historical_candles
+                with CACHE_LOCK:
+                    stale = [k for k in HIST_MINUTE_CACHE if k[2] != today_iso]
+                    for k in stale:
+                        del HIST_MINUTE_CACHE[k]
+                    HIST_MINUTE_CACHE[cache_key] = historical_candles
             except (ValueError, AttributeError):
                 historical_candles = []
         else:
@@ -484,6 +616,7 @@ def ut_bot_strategy_scan(
     slow_ema: int = Query(default=20, ge=3, le=200),
     lookback_bars: int = Query(default=20, ge=1, le=100),
     max_stocks: int = Query(default=20, ge=1, le=50),
+    _: None = Depends(require_workspace_access),
 ) -> dict[str, Any]:
     """Run the Magic SwingEdge + UT Bot + 200 HMA strategy on live intraday candles."""
     access_token = load_access_token()
@@ -540,8 +673,9 @@ def ut_bot_strategy_scan(
                 result = future.result()
                 if result:
                     rows.append(result)
-    except HTTPException:
-        SESSION_FILE.unlink(missing_ok=True)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            clear_session()
         raise
 
     # Sort active BUY/SELL signals first (most recent bar first), then remaining watched symbols.
@@ -591,6 +725,7 @@ def backtest_sleeping_stock(
     ut_atr_period: int = Query(default=10, ge=1, le=100),
     ut_use_heikin: bool = Query(default=False),
     refresh_cache: bool = Query(default=False),
+    _: None = Depends(require_workspace_access),
 ) -> dict[str, Any]:
     """Run Sleeping Stock, UT Bot Alerts, or Combined backtest across Nifty 100 or selected tickers."""
     if strategy_mode not in VALID_STRATEGY_MODES:
@@ -642,7 +777,9 @@ def backtest_sleeping_stock(
     history_from_date = compute_warmup_start(start_date, resistance_years, strategy_mode, ut_atr_period)
 
     symbols_only = [sym for sym, _, _ in mapped]
-    need_network = refresh_cache or not all_stocks_cached(symbols_only, DAILY_CACHE_DIR, history_from_date, end_date)
+    need_network = refresh_cache or not all_stocks_cached(
+        symbols_only, DAILY_CACHE_DIR, history_from_date, end_date, storage=STORAGE
+    )
     config = StrategyConfig(
         strategy_mode=strategy_mode,
         rsi_length=rsi_length,
@@ -677,9 +814,10 @@ def backtest_sleeping_stock(
             start_date=start_date,
             end_date=end_date,
             refresh_cache=refresh_cache,
+            storage=STORAGE,
         )
     except UpstoxAuthError as exc:
-        SESSION_FILE.unlink(missing_ok=True)
+        clear_session()
         raise HTTPException(status_code=401, detail=str(exc)) from exc
 
     return {
@@ -713,7 +851,8 @@ def fetch_candles_for_timeframe(
     unit, interval = TIMEFRAME_CONFIG[timeframe]
     today_iso = today_date.isoformat()
     cache_key = (instrument_key, timeframe, today_iso, lookback_days)
-    historical_candles = HIST_TF_CACHE.get(cache_key)
+    with CACHE_LOCK:
+        historical_candles = HIST_TF_CACHE.get(cache_key)
 
     if historical_candles is None:
         end_date = today_date - timedelta(days=1)
@@ -750,23 +889,41 @@ def fetch_candles_for_timeframe(
             chunk_end = chunk_start - timedelta(days=1)
 
         historical_candles = collected
-        HIST_TF_CACHE[cache_key] = historical_candles
+        with CACHE_LOCK:
+            stale = [k for k in HIST_TF_CACHE if k[2] != today_iso]
+            for k in stale:
+                del HIST_TF_CACHE[k]
+            HIST_TF_CACHE[cache_key] = historical_candles
 
     intraday_candles: list[list[Any]] = []
-    if unit == "minutes":
-        intraday_url = f"{UPSTOX_INTRADAY_URL}/{quote(instrument_key, safe='')}/minutes/{interval}"
-        try:
-            intra_resp = requests.get(
-                intraday_url,
-                headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
-                timeout=20,
-            )
-            if intra_resp.status_code in (401, 403):
-                raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
-            if intra_resp.ok:
-                intraday_candles = intra_resp.json().get("data", {}).get("candles", []) or []
-        except requests.RequestException:
-            intraday_candles = []
+    intra_interval = interval if unit == "minutes" else 1
+    intraday_url = f"{UPSTOX_INTRADAY_URL}/{quote(instrument_key, safe='')}/minutes/{intra_interval}"
+    try:
+        intra_resp = requests.get(
+            intraday_url,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {access_token}"},
+            timeout=20,
+        )
+        if intra_resp.status_code in (401, 403):
+            raise HTTPException(status_code=401, detail="Upstox session expired. Please log in again.")
+        if intra_resp.ok:
+            raw_intra = intra_resp.json().get("data", {}).get("candles", []) or []
+            if unit == "minutes":
+                intraday_candles = raw_intra
+            elif raw_intra:
+                # Aggregate today's 1m candles chronologically into today's live daily candle.
+                ordered = sorted(raw_intra, key=lambda c: c[0])
+                intraday_candles = [[
+                    f"{today_iso}T09:15:00+05:30",
+                    ordered[0][1],
+                    max(float(c[2]) for c in ordered),
+                    min(float(c[3]) for c in ordered),
+                    ordered[-1][4],
+                    sum(float(c[5]) for c in ordered),
+                    ordered[-1][6] if len(ordered[-1]) > 6 else 0,
+                ]]
+    except requests.RequestException:
+        intraday_candles = []
 
     return historical_candles + intraday_candles
 
@@ -785,6 +942,7 @@ def ut_bot_tsl_strategy(
     qty: int = Query(default=1, ge=1, le=100000),
     initial_capital: float = Query(default=100000.0, ge=1000.0, le=100000000.0),
     fee_pct: float = Query(default=0.0, ge=0.0, le=5.0),
+    _: None = Depends(require_workspace_access),
 ) -> dict[str, Any]:
     """Run the Long & Short UT Bot + Stepped Points Trailing SL strategy on an adjustable timeframe."""
     if timeframe not in TIMEFRAME_CONFIG:
@@ -833,8 +991,9 @@ def ut_bot_tsl_strategy(
             for future in as_completed(futures):
                 ticker, company = futures[future]
                 stock_candles[ticker] = (company, future.result())
-    except HTTPException:
-        SESSION_FILE.unlink(missing_ok=True)
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            clear_session()
         raise
 
     config = UtBotTslConfig(
@@ -880,71 +1039,75 @@ class PaperStartRequest(BaseModel):
 
 def run_paper_tick(replay_unprocessed: bool = False, raise_on_auth: bool = True) -> dict[str, Any]:
     """Fetch fresh candles for paper symbols and advance the paper trading engine."""
-    snap = PAPER_ENGINE.get_snapshot()
-    access_token = load_access_token()
-    if not access_token:
-        msg = "Please log in to Upstox to evaluate live paper trades."
-        PAPER_ENGINE.set_error(msg)
-        if raise_on_auth:
-            raise HTTPException(status_code=401, detail=msg)
-        return PAPER_ENGINE.get_snapshot()
+    with PAPER_TICK_LOCK:
+        snap = PAPER_ENGINE.get_snapshot()
+        access_token = load_access_token()
+        if not access_token:
+            msg = "Please log in to Upstox to evaluate live paper trades."
+            PAPER_ENGINE.set_error(msg)
+            if raise_on_auth:
+                raise HTTPException(status_code=401, detail=msg)
+            return PAPER_ENGINE.get_snapshot()
 
-    timeframe = snap["timeframe"]
-    if timeframe not in TIMEFRAME_CONFIG:
-        timeframe = "1m"
+        timeframe = snap["timeframe"]
+        if timeframe not in TIMEFRAME_CONFIG:
+            timeframe = "1m"
 
-    instrument_keys = get_upstox_instruments()
-    active_symbols = list(dict.fromkeys(snap["symbols"] + [p["symbol"] for p in snap["open_positions"]]))[:30]
-    mapped = [(sym, instrument_keys[sym]) for sym in active_symbols if sym in instrument_keys]
-    if not mapped:
-        msg = "No valid NSE equity tickers matched Upstox instruments for paper trading."
-        PAPER_ENGINE.set_error(msg)
-        if raise_on_auth:
-            raise HTTPException(status_code=400, detail=msg)
-        return PAPER_ENGINE.get_snapshot()
+        instrument_keys = get_upstox_instruments()
+        active_symbols = list(dict.fromkeys(snap["symbols"] + [p["symbol"] for p in snap["open_positions"]]))[:30]
+        mapped = [(sym, instrument_keys[sym]) for sym in active_symbols if sym in instrument_keys]
+        if not mapped:
+            msg = "No valid NSE equity tickers matched Upstox instruments for paper trading."
+            PAPER_ENGINE.set_error(msg)
+            if raise_on_auth:
+                raise HTTPException(status_code=400, detail=msg)
+            return PAPER_ENGINE.get_snapshot()
 
-    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    lookback_days = 60 if timeframe == "1D" else 15
-    candles_by_symbol: dict[str, list[list[Any]]] = {}
-    try:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = {
-                pool.submit(
-                    fetch_candles_for_timeframe,
-                    key,
-                    access_token,
-                    timeframe,
-                    lookback_days,
-                    today,
-                ): sym
-                for sym, key in mapped
-            }
-            for future in as_completed(futures):
-                sym = futures[future]
-                candles_by_symbol[sym] = future.result()
-    except HTTPException as exc:
-        if exc.status_code == 401:
-            SESSION_FILE.unlink(missing_ok=True)
-            PAPER_ENGINE.set_error(exc.detail)
-        if raise_on_auth:
-            raise
-        return PAPER_ENGINE.get_snapshot()
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        lookback_days = 60 if timeframe == "1D" else 15
+        candles_by_symbol: dict[str, list[list[Any]]] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = {
+                    pool.submit(
+                        fetch_candles_for_timeframe,
+                        key,
+                        access_token,
+                        timeframe,
+                        lookback_days,
+                        today,
+                    ): sym
+                    for sym, key in mapped
+                }
+                for future in as_completed(futures):
+                    sym = futures[future]
+                    candles_by_symbol[sym] = future.result()
+        except HTTPException as exc:
+            if exc.status_code in (401, 403):
+                clear_session()
+                PAPER_ENGINE.set_error(exc.detail)
+            if raise_on_auth:
+                raise
+            return PAPER_ENGINE.get_snapshot()
 
-    return PAPER_ENGINE.process_candles(
-        candles_by_symbol=candles_by_symbol,
-        now_ist=datetime.now(ZoneInfo("Asia/Kolkata")),
-        replay_unprocessed=replay_unprocessed,
-    )
+        return PAPER_ENGINE.process_candles(
+            candles_by_symbol=candles_by_symbol,
+            now_ist=datetime.now(ZoneInfo("Asia/Kolkata")),
+            replay_unprocessed=replay_unprocessed,
+        )
 
 
 @app.get("/api/strategy/ut-bot-tsl/paper")
-def get_ut_bot_tsl_paper() -> dict[str, Any]:
+def get_ut_bot_tsl_paper(_: None = Depends(require_workspace_access)) -> dict[str, Any]:
     """Return current live paper trading portfolio, positions, and order log."""
     return PAPER_ENGINE.get_snapshot()
 
 
 @app.post("/api/strategy/ut-bot-tsl/paper/start")
-def start_ut_bot_tsl_paper(payload: PaperStartRequest) -> dict[str, Any]:
+def start_ut_bot_tsl_paper(
+    payload: PaperStartRequest,
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
     """Start or update live paper trading for UT Bot Stepped TSL."""
     if payload.timeframe not in TIMEFRAME_CONFIG:
         raise HTTPException(
@@ -960,7 +1123,9 @@ def start_ut_bot_tsl_paper(payload: PaperStartRequest) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Provide at least one stock symbol.")
 
     instrument_keys = get_upstox_instruments()
-    valid_symbols = [s for s in dict.fromkeys(symbols) if s in instrument_keys][:30]
+    unique_symbols = list(dict.fromkeys(symbols))[:30]
+    valid_symbols = [s for s in unique_symbols if s in instrument_keys]
+    missing_symbols = [s for s in unique_symbols if s not in instrument_keys]
     if not valid_symbols:
         raise HTTPException(status_code=400, detail="No valid NSE equity tickers matched Upstox instruments.")
 
@@ -980,18 +1145,22 @@ def start_ut_bot_tsl_paper(payload: PaperStartRequest) -> dict[str, Any]:
         timeframe=payload.timeframe,
         config=config,
         market_hours_only=payload.market_hours_only,
+        missing_symbols=missing_symbols,
     )
     return run_paper_tick(replay_unprocessed=False, raise_on_auth=True)
 
 
 @app.post("/api/strategy/ut-bot-tsl/paper/stop")
-def stop_ut_bot_tsl_paper() -> dict[str, Any]:
+def stop_ut_bot_tsl_paper(_: None = Depends(require_workspace_access)) -> dict[str, Any]:
     """Pause live paper trading execution."""
     return PAPER_ENGINE.stop()
 
 
 @app.post("/api/strategy/ut-bot-tsl/paper/tick")
-def tick_ut_bot_tsl_paper(replay: bool = Query(default=False)) -> dict[str, Any]:
+def tick_ut_bot_tsl_paper(
+    replay: bool = Query(default=False),
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
     """Poll latest Upstox candles and execute any newly confirmed paper orders."""
     snap = PAPER_ENGINE.get_snapshot()
     if not snap["enabled"] and not replay:
@@ -1000,7 +1169,10 @@ def tick_ut_bot_tsl_paper(replay: bool = Query(default=False)) -> dict[str, Any]
 
 
 @app.post("/api/strategy/ut-bot-tsl/paper/close")
-def close_ut_bot_tsl_paper_position(symbol: str = Query(min_length=1, max_length=40)) -> dict[str, Any]:
+def close_ut_bot_tsl_paper_position(
+    symbol: str = Query(min_length=1, max_length=40),
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
     """Manually square off an open paper position at its latest market price."""
     try:
         return PAPER_ENGINE.manual_close_position(symbol)
@@ -1009,12 +1181,66 @@ def close_ut_bot_tsl_paper_position(symbol: str = Query(min_length=1, max_length
 
 
 @app.post("/api/strategy/ut-bot-tsl/paper/reset")
-def reset_ut_bot_tsl_paper(initial_capital: float | None = Query(default=None, ge=1000.0, le=100000000.0)) -> dict[str, Any]:
+def reset_ut_bot_tsl_paper(
+    initial_capital: float | None = Query(default=None, ge=1000.0, le=100000000.0),
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
     """Reset paper trading positions, trade history, and P&L."""
     return PAPER_ENGINE.reset(initial_capital=initial_capital)
 
 
+@app.api_route("/api/cron/paper-tick", methods=["GET", "POST"])
+def cron_paper_tick(request: Request, secret: str = Query(default="")) -> dict[str, Any]:
+    """External keep-alive / cron endpoint to keep free cloud hosts awake and tick paper orders."""
+    expected = CRON_SECRET or APP_ACCESS_KEY
+    if expected:
+        auth_header = request.headers.get("Authorization", "")
+        bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        provided = (
+            request.headers.get("X-Cron-Secret", "").strip()
+            or request.headers.get("X-Access-Key", "").strip()
+            or bearer
+            or secret.strip()
+        )
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Invalid cron secret or workspace access key.")
+
+    snap = PAPER_ENGINE.get_snapshot()
+    if not snap["enabled"]:
+        return {"status": "idle", "paper_enabled": False}
+    updated = run_paper_tick(replay_unprocessed=False, raise_on_auth=False)
+    return {
+        "status": "ticked",
+        "paper_enabled": updated["enabled"],
+        "last_tick_at": updated["last_tick_at"],
+        "open_positions": len(updated["open_positions"]),
+        "overall_net_pnl": updated["summary"]["overall_net_pnl"],
+    }
+
+
 @app.post("/api/logout")
-def logout() -> dict[str, bool]:
-    SESSION_FILE.unlink(missing_ok=True)
+def logout(_: None = Depends(require_workspace_access)) -> dict[str, bool]:
+    clear_session()
+    if PAPER_ENGINE.get_snapshot()["enabled"]:
+        PAPER_ENGINE.stop()
+    with CACHE_LOCK:
+        HIST_MINUTE_CACHE.clear()
+        HIST_TF_CACHE.clear()
     return {"logged_out": True}
+
+
+FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
+if SERVE_STATIC_FRONTEND and (FRONTEND_DIST / "index.html").exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        dist_root = FRONTEND_DIST.resolve()
+        if full_path and candidate.is_file() and dist_root in candidate.parents:
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))

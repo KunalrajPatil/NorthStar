@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, ExternalLink, X } from "lucide-react";
 
-export function SetupGuideModal({ isOpen, onClose, apiKey = "", mode = "login" }) {
+export function SetupGuideModal({
+  isOpen,
+  onClose,
+  apiKey = "",
+  mode = "login",
+  redirectUri = "http://localhost:8000/callback",
+}) {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -16,9 +22,10 @@ export function SetupGuideModal({ isOpen, onClose, apiKey = "", mode = "login" }
   if (!isOpen) return null;
 
   const cleanKey = apiKey.trim();
+  const effectiveRedirectUri = (redirectUri || "http://localhost:8000/callback").trim();
   const authUrl = `https://api.upstox.com/v2/login/authorization/dialog?response_type=code&client_id=${encodeURIComponent(
     cleanKey || "YOUR_API_KEY"
-  )}&redirect_uri=${encodeURIComponent("http://localhost:8000/callback")}`;
+  )}&redirect_uri=${encodeURIComponent(effectiveRedirectUri)}`;
 
   async function handleCopy() {
     try {
@@ -62,7 +69,7 @@ export function SetupGuideModal({ isOpen, onClose, apiKey = "", mode = "login" }
               <strong>Set your Upstox redirect URI</strong>
               <p>
                 In your Upstox Developer app settings, set the redirect URI to{" "}
-                <code>http://localhost:8000/callback</code>.
+                <code>{effectiveRedirectUri}</code>.
               </p>
             </div>
           </div>
@@ -104,7 +111,7 @@ export function SetupGuideModal({ isOpen, onClose, apiKey = "", mode = "login" }
               <p>
                 <strong>Bullish</strong> triggers when Short SMA crosses above Long SMA;{" "}
                 <strong>Bearish</strong> triggers when it crosses below. Access tokens stay on
-                your local backend and expire at 3:30 AM the following day.
+                your backend server and expire at 3:30 AM the following day.
               </p>
             </div>
           </div>

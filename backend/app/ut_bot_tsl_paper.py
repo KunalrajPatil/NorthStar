@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime, time, timedelta
 import json
 import math
+import os
 from pathlib import Path
 import threading
 from typing import Any
@@ -59,6 +60,7 @@ def _default_paper_state() -> dict[str, Any]:
         "market_hours_only": True,
         "timeframe": "1m",
         "symbols": ["BEML"],
+        "missing_symbols": [],
         "config": asdict(UtBotTslConfig()),
         "positions": {},
         "last_processed_ts": {},
@@ -74,16 +76,16 @@ def _config_from_dict(raw: dict[str, Any]) -> UtBotTslConfig:
     defaults = asdict(UtBotTslConfig())
     merged = {k: raw.get(k, v) for k, v in defaults.items()}
     return UtBotTslConfig(
-        key_value=float(merged["key_value"]),
-        atr_period=int(merged["atr_period"]),
-        target_pts=float(merged["target_pts"]),
-        initial_sl_pts=float(merged["initial_sl_pts"]),
-        trail_step_pts=float(merged["trail_step_pts"]),
-        trail_shift_pts=float(merged["trail_shift_pts"]),
-        qty=int(merged["qty"]),
-        initial_capital=float(merged["initial_capital"]),
-        fee_pct=float(merged["fee_pct"]),
-        tick_size=float(merged["tick_size"]),
+        key_value=max(0.1, float(merged["key_value"])),
+        atr_period=max(1, int(merged["atr_period"])),
+        target_pts=max(0.1, float(merged["target_pts"])),
+        initial_sl_pts=max(0.1, float(merged["initial_sl_pts"])),
+        trail_step_pts=max(0.1, float(merged["trail_step_pts"])),
+        trail_shift_pts=max(0.0, float(merged["trail_shift_pts"])),
+        qty=max(1, int(merged["qty"])),
+        initial_capital=max(1000.0, float(merged["initial_capital"])),
+        fee_pct=max(0.0, float(merged["fee_pct"])),
+        tick_size=max(0.001, float(merged["tick_size"])),
     )
 
 
@@ -124,28 +126,46 @@ def _format_bar_time(bar_ts: pd.Timestamp, timeframe: str) -> str:
 
 
 class UtBotPaperEngine:
-    """Thread-safe, JSON-persisted paper trading state machine for UT Bot TSL."""
+    """Thread-safe, DB/JSON-persisted paper trading state machine for UT Bot TSL."""
 
-    def __init__(self, state_file: Path) -> None:
+    STORAGE_KEY = "paper_trading_ut_tsl"
+
+    def __init__(self, state_file: Path, storage: Any = None) -> None:
         self.state_file = state_file
+        self.storage = storage
         self._lock = threading.RLock()
         self._state = self._load()
 
     def _load(self) -> dict[str, Any]:
+        if self.storage is not None:
+            stored = self.storage.get_json(self.STORAGE_KEY)
+            if isinstance(stored, dict):
+                base = _default_paper_state()
+                base.update(stored)
+                return base
         if not self.state_file.exists():
             return _default_paper_state()
         try:
             raw = json.loads(self.state_file.read_text(encoding="utf-8"))
             base = _default_paper_state()
             base.update(raw)
+            if self.storage is not None:
+                self.storage.set_json(self.STORAGE_KEY, base)
             return base
         except (OSError, json.JSONDecodeError):
             return _default_paper_state()
 
     def _save(self) -> None:
+        if self.storage is not None:
+            self.storage.set_json(self.STORAGE_KEY, self._state)
+            return
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         tmp.replace(self.state_file)
 
     def start(
@@ -155,6 +175,7 @@ class UtBotPaperEngine:
         config: UtBotTslConfig,
         market_hours_only: bool,
         now_ist: datetime | None = None,
+        missing_symbols: list[str] | None = None,
     ) -> dict[str, Any]:
         """Enable live paper trading with the given symbols, timeframe, and strategy config."""
         now = now_ist or datetime.now(IST)
@@ -165,6 +186,7 @@ class UtBotPaperEngine:
             self._state["market_hours_only"] = bool(market_hours_only)
             self._state["timeframe"] = timeframe
             self._state["symbols"] = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+            self._state["missing_symbols"] = list(missing_symbols or [])
             self._state["config"] = asdict(config)
             # Reset cursors for flat symbols so newly started paper trading anchors at the live bar
             # rather than replaying historical signals since a prior stopped session.
@@ -442,6 +464,7 @@ class UtBotPaperEngine:
                 "market_hours_only": bool(self._state.get("market_hours_only", True)),
                 "timeframe": self._state.get("timeframe", "1m"),
                 "symbols": list(self._state.get("symbols", ["BEML"])),
+                "missing_symbols": list(self._state.get("missing_symbols", [])),
                 "config": asdict(config),
                 "summary": {
                     "initial_capital": round(config.initial_capital, 2),

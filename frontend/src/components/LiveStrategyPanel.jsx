@@ -13,8 +13,8 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-
-const API_ROOT = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import { NumericInput } from "./NumericInput";
+import { apiFetch } from "../utils/api";
 
 const INTERVAL_OPTIONS = [
   { value: 1, label: "1m" },
@@ -68,6 +68,7 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
   const [notifyEnabled, setNotifyEnabled] = useState(false);
 
   const seenKeysRef = useRef(new Set());
+  const inFlightRef = useRef(false);
 
   const updateParam = (key, value) => {
     onLiveUpdate((prev) => ({
@@ -77,6 +78,17 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
   };
 
   const runScan = useCallback(async () => {
+    if (inFlightRef.current) return;
+    const { utKeyValue, utAtrPeriod, hmaLength, lookbackBars, maxStocks } = params;
+    if (![utKeyValue, utAtrPeriod, hmaLength, lookbackBars, maxStocks].every((v) => v !== "" && Number.isFinite(Number(v)))) {
+      setError("Please enter valid numbers for all UT Bot parameters.");
+      return;
+    }
+    if (utKeyValue < 0.5 || utKeyValue > 20 || utAtrPeriod < 2 || utAtrPeriod > 100 || hmaLength < 10 || hmaLength > 300 || lookbackBars < 1 || lookbackBars > 100 || maxStocks < 1 || maxStocks > 50) {
+      setError("Check ranges: Key Value 0.5–20, ATR Period 2–100, HMA 10–300, Lookback 1–100, Max Stocks 1–50.");
+      return;
+    }
+    inFlightRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -92,7 +104,7 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
         lookback_bars: String(params.lookbackBars),
         max_stocks: String(params.maxStocks),
       });
-      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot?${query}`);
+      const response = await apiFetch(`/api/strategy/ut-bot?${query}`);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(
@@ -153,6 +165,7 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
     } catch (err) {
       setError(err.message || "Could not reach the local scanner backend.");
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [notifyEnabled, onLiveUpdate, params, soundEnabled]);
@@ -279,13 +292,10 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
           <label className="signal-input">
             <span>UT Key Value</span>
             <div>
-              <input
-                type="number"
-                step="0.1"
-                min="0.5"
-                max="20"
+              <NumericInput
                 value={params.utKeyValue}
-                onChange={(event) => updateParam("utKeyValue", Number(event.target.value))}
+                fallback={5.0}
+                onChange={(val) => updateParam("utKeyValue", val)}
               />
             </div>
           </label>
@@ -293,12 +303,11 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
           <label className="signal-input">
             <span>UT ATR Period</span>
             <div>
-              <input
-                type="number"
-                min="2"
-                max="100"
+              <NumericInput
+                integer
                 value={params.utAtrPeriod}
-                onChange={(event) => updateParam("utAtrPeriod", Number(event.target.value))}
+                fallback={21}
+                onChange={(val) => updateParam("utAtrPeriod", val)}
               />
             </div>
           </label>
@@ -306,12 +315,11 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
           <label className="signal-input">
             <span>200 HMA Length</span>
             <div>
-              <input
-                type="number"
-                min="10"
-                max="300"
+              <NumericInput
+                integer
                 value={params.hmaLength}
-                onChange={(event) => updateParam("hmaLength", Number(event.target.value))}
+                fallback={200}
+                onChange={(val) => updateParam("hmaLength", val)}
               />
             </div>
           </label>
@@ -319,12 +327,11 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
           <label className="signal-input">
             <span>Signal Lookback</span>
             <div>
-              <input
-                type="number"
-                min="1"
-                max="100"
+              <NumericInput
+                integer
                 value={params.lookbackBars}
-                onChange={(event) => updateParam("lookbackBars", Number(event.target.value))}
+                fallback={20}
+                onChange={(val) => updateParam("lookbackBars", val)}
               />
               <small>bars</small>
             </div>
@@ -333,13 +340,12 @@ export function LiveStrategyPanel({ liveState, onLiveUpdate }) {
           <label className="signal-input">
             <span>Max Nifty 100</span>
             <div>
-              <input
-                type="number"
-                min="1"
-                max="50"
-                disabled={Boolean(params.symbols.trim())}
+              <NumericInput
+                integer
                 value={params.maxStocks}
-                onChange={(event) => updateParam("maxStocks", Number(event.target.value))}
+                fallback={20}
+                disabled={Boolean(params.symbols.trim())}
+                onChange={(val) => updateParam("maxStocks", val)}
               />
               <small>stocks</small>
             </div>

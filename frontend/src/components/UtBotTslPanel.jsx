@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowDown,
@@ -19,8 +19,9 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-
-const API_ROOT = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+import { NumericInput } from "./NumericInput";
+import { apiFetch } from "../utils/api";
+import { exportObjectsToCsv } from "../utils/csv";
 
 const TIMEFRAME_OPTIONS = [
   { value: "1m", label: "1m" },
@@ -99,27 +100,6 @@ function formatSignedINR(value) {
   })}`;
 }
 
-function csvEscape(value) {
-  const str = String(value ?? "");
-  return /[",\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
-}
-
-function exportRowsAsCsv(rows, filename) {
-  if (!rows.length) return;
-  const headers = Object.keys(rows[0]);
-  const csvLines = [
-    headers.join(","),
-    ...rows.map((row) => headers.map((h) => csvEscape(row[h])).join(",")),
-  ];
-  const blob = new Blob([csvLines.join("\n")], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
 function SortButton({ label, columnKey, sortConfig, onSort, alignRight = false }) {
   const isActive = sortConfig.key === columnKey;
   const Icon = !isActive
@@ -176,8 +156,9 @@ function TslEquityChart({ equityCurve, initialCapital }) {
     equityCurve.length - 1
   ).toFixed(1)},${(padTop + plotH).toFixed(1)}`;
 
-  const active = hoverIdx !== null ? equityCurve[hoverIdx] : equityCurve[equityCurve.length - 1];
-  const activeX = hoverIdx !== null ? toX(hoverIdx) : toX(equityCurve.length - 1);
+  const safeIdx = hoverIdx !== null ? Math.min(hoverIdx, equityCurve.length - 1) : equityCurve.length - 1;
+  const active = equityCurve[safeIdx];
+  const activeX = toX(safeIdx);
   const activeY = toY(Number(active.total_equity));
 
   function handleMouseMove(event) {
@@ -276,6 +257,53 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
   const [sideFilter, setSideFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [tradeSort, setTradeSort] = useState({ key: "entry_time", direction: "desc" });
+  const runningRef = useRef(false);
+  const paperBusyRef = useRef(false);
+
+  const validateStrategyParams = useCallback(
+    (requireLookback) => {
+      if (!params.symbols.trim()) {
+        return "Enter at least one NSE stock symbol (e.g. BEML).";
+      }
+      const requiredNums = [
+        params.keyValue,
+        params.atrPeriod,
+        params.targetPts,
+        params.initialSlPts,
+        params.trailStepPts,
+        params.trailShiftPts,
+        params.qty,
+        params.initialCapital,
+        params.feePct,
+      ];
+      if (requireLookback) requiredNums.push(params.lookbackDays);
+      if (requiredNums.some((v) => v === "" || !Number.isFinite(Number(v)))) {
+        return "Please enter valid numbers for all strategy parameters.";
+      }
+      if (params.keyValue < 0.1 || params.keyValue > 30) {
+        return "UT Key Value must be between 0.1 and 30.";
+      }
+      if (params.atrPeriod < 1 || params.atrPeriod > 100) {
+        return "ATR Period must be between 1 and 100.";
+      }
+      if (
+        params.targetPts < 0.5 ||
+        params.initialSlPts < 0.5 ||
+        params.trailStepPts < 0.5 ||
+        params.trailShiftPts < 0.1
+      ) {
+        return "Target, Initial SL, Trail Step must be >= 0.5 pts and SL Shift >= 0.1 pts.";
+      }
+      if (requireLookback) {
+        const maxDays = params.timeframe === "1D" ? 730 : 90;
+        if (params.lookbackDays < 1 || params.lookbackDays > maxDays) {
+          return `Lookback days for ${params.timeframe} must be between 1 and ${maxDays}.`;
+        }
+      }
+      return "";
+    },
+    [params]
+  );
 
   function updateParam(key, value) {
     onTslUpdate((prev) => ({
@@ -294,7 +322,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
 
   const fetchPaperSnapshot = useCallback(async () => {
     try {
-      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper`);
+      const response = await apiFetch("/api/strategy/ut-bot-tsl/paper");
       if (response.ok) {
         const data = await response.json();
         onTslUpdate((prev) => ({ ...prev, paper: data }));
@@ -309,16 +337,14 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
   }, [fetchPaperSnapshot]);
 
   const runStrategy = useCallback(async () => {
-    if (!params.symbols.trim()) {
-      setError("Enter at least one NSE stock symbol (e.g. BEML).");
-      return;
-    }
-    const maxDays = params.timeframe === "1D" ? 730 : 90;
-    if (params.lookbackDays < 1 || params.lookbackDays > maxDays) {
-      setError(`Lookback days for ${params.timeframe} must be between 1 and ${maxDays}.`);
+    if (runningRef.current) return;
+    const validationError = validateStrategyParams(true);
+    if (validationError) {
+      setError(validationError);
       return;
     }
 
+    runningRef.current = true;
     setLoading(true);
     setError("");
     try {
@@ -336,7 +362,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
         initial_capital: String(params.initialCapital),
         fee_pct: String(params.feePct),
       });
-      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl?${query}`);
+      const response = await apiFetch(`/api/strategy/ut-bot-tsl?${query}`);
       const data = await response.json();
       if (!response.ok) {
         throw new Error(
@@ -348,17 +374,20 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     } catch (err) {
       setError(err.message || "Could not reach the local backend.");
     } finally {
+      runningRef.current = false;
       setLoading(false);
     }
-  }, [params, onTslUpdate]);
+  }, [params, onTslUpdate, validateStrategyParams]);
 
   const tickPaper = useCallback(
     async (replay = false) => {
+      if (paperBusyRef.current) return;
+      paperBusyRef.current = true;
       setPaperBusy(true);
       setError("");
       try {
-        const response = await fetch(
-          `${API_ROOT}/api/strategy/ut-bot-tsl/paper/tick?replay=${replay ? "true" : "false"}`,
+        const response = await apiFetch(
+          `/api/strategy/ut-bot-tsl/paper/tick?replay=${replay ? "true" : "false"}`,
           { method: "POST" }
         );
         const data = await response.json();
@@ -370,6 +399,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
       } catch (err) {
         setError(err.message || "Could not sync live paper trades.");
       } finally {
+        paperBusyRef.current = false;
         setPaperBusy(false);
       }
     },
@@ -377,14 +407,16 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
   );
 
   async function startPaperTrading() {
-    if (!params.symbols.trim()) {
-      setError("Enter at least one NSE stock symbol (e.g. BEML) before starting paper trading.");
+    const validationError = validateStrategyParams(false);
+    if (validationError) {
+      setError(validationError);
       return;
     }
+    paperBusyRef.current = true;
     setPaperBusy(true);
     setError("");
     try {
-      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper/start`, {
+      const response = await apiFetch("/api/strategy/ut-bot-tsl/paper/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -413,6 +445,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     } catch (err) {
       setError(err.message || "Could not start paper trading.");
     } finally {
+      paperBusyRef.current = false;
       setPaperBusy(false);
     }
   }
@@ -421,7 +454,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     setPaperBusy(true);
     setError("");
     try {
-      const response = await fetch(`${API_ROOT}/api/strategy/ut-bot-tsl/paper/stop`, { method: "POST" });
+      const response = await apiFetch("/api/strategy/ut-bot-tsl/paper/stop", { method: "POST" });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not pause paper trading.");
       onTslUpdate((prev) => ({ ...prev, paper: data }));
@@ -436,8 +469,8 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     setPaperBusy(true);
     setError("");
     try {
-      const response = await fetch(
-        `${API_ROOT}/api/strategy/ut-bot-tsl/paper/reset?initial_capital=${encodeURIComponent(
+      const response = await apiFetch(
+        `/api/strategy/ut-bot-tsl/paper/reset?initial_capital=${encodeURIComponent(
           params.initialCapital
         )}`,
         { method: "POST" }
@@ -456,8 +489,8 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
     setPaperBusy(true);
     setError("");
     try {
-      const response = await fetch(
-        `${API_ROOT}/api/strategy/ut-bot-tsl/paper/close?symbol=${encodeURIComponent(symbol)}`,
+      const response = await apiFetch(
+        `/api/strategy/ut-bot-tsl/paper/close?symbol=${encodeURIComponent(symbol)}`,
         { method: "POST" }
       );
       const data = await response.json();
@@ -646,12 +679,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
               <label className="signal-input">
                 <span>Lookback History</span>
                 <div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={params.timeframe === "1D" ? 730 : 90}
+                  <NumericInput
+                    integer
                     value={params.lookbackDays}
-                    onChange={(e) => updateParam("lookbackDays", Number(e.target.value) || 10)}
+                    fallback={10}
+                    onChange={(val) => updateParam("lookbackDays", val)}
                   />
                   <small>days</small>
                 </div>
@@ -672,13 +704,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>UT Key Value (Sensitivity)</span>
               <div>
-                <input
-                  type="number"
-                  min={0.1}
-                  max={30}
-                  step={0.5}
+                <NumericInput
                   value={params.keyValue}
-                  onChange={(e) => updateParam("keyValue", Number(e.target.value) || 6.0)}
+                  fallback={6.0}
+                  onChange={(val) => updateParam("keyValue", val)}
                 />
                 <small>a</small>
               </div>
@@ -687,12 +716,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>ATR Period</span>
               <div>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
+                <NumericInput
+                  integer
                   value={params.atrPeriod}
-                  onChange={(e) => updateParam("atrPeriod", Number(e.target.value) || 2)}
+                  fallback={2}
+                  onChange={(val) => updateParam("atrPeriod", val)}
                 />
                 <small>bars</small>
               </div>
@@ -701,12 +729,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>Target (Points)</span>
               <div>
-                <input
-                  type="number"
-                  min={0.5}
-                  step={0.5}
+                <NumericInput
                   value={params.targetPts}
-                  onChange={(e) => updateParam("targetPts", Number(e.target.value) || 8.0)}
+                  fallback={8.0}
+                  onChange={(val) => updateParam("targetPts", val)}
                 />
                 <small>pts</small>
               </div>
@@ -715,12 +741,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>Initial Stop Loss (Points)</span>
               <div>
-                <input
-                  type="number"
-                  min={0.5}
-                  step={0.5}
+                <NumericInput
                   value={params.initialSlPts}
-                  onChange={(e) => updateParam("initialSlPts", Number(e.target.value) || 4.0)}
+                  fallback={4.0}
+                  onChange={(val) => updateParam("initialSlPts", val)}
                 />
                 <small>pts</small>
               </div>
@@ -729,12 +753,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>Trailing Step Trigger</span>
               <div>
-                <input
-                  type="number"
-                  min={0.5}
-                  step={0.5}
+                <NumericInput
                   value={params.trailStepPts}
-                  onChange={(e) => updateParam("trailStepPts", Number(e.target.value) || 3.0)}
+                  fallback={3.0}
+                  onChange={(val) => updateParam("trailStepPts", val)}
                 />
                 <small>pts gain</small>
               </div>
@@ -743,12 +765,10 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>SL Shift Per Step</span>
               <div>
-                <input
-                  type="number"
-                  min={0.1}
-                  step={0.5}
+                <NumericInput
                   value={params.trailShiftPts}
-                  onChange={(e) => updateParam("trailShiftPts", Number(e.target.value) || 1.0)}
+                  fallback={1.0}
+                  onChange={(val) => updateParam("trailShiftPts", val)}
                 />
                 <small>pts shift</small>
               </div>
@@ -757,27 +777,35 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             <label className="signal-input">
               <span>Qty / Trade (Fixed)</span>
               <div>
-                <input
-                  type="number"
-                  min={1}
-                  max={100000}
+                <NumericInput
+                  integer
                   value={params.qty}
-                  onChange={(e) => updateParam("qty", Number(e.target.value) || 1)}
+                  fallback={1}
+                  onChange={(val) => updateParam("qty", val)}
                 />
                 <small>shares</small>
               </div>
             </label>
 
             <label className="signal-input">
+              <span>Initial Capital</span>
+              <div>
+                <NumericInput
+                  value={params.initialCapital}
+                  fallback={100000}
+                  onChange={(val) => updateParam("initialCapital", val)}
+                />
+                <small>INR</small>
+              </div>
+            </label>
+
+            <label className="signal-input">
               <span>One-Way Fee / Slippage</span>
               <div>
-                <input
-                  type="number"
-                  min={0}
-                  max={5}
-                  step={0.05}
+                <NumericInput
                   value={params.feePct}
-                  onChange={(e) => updateParam("feePct", Number(e.target.value) || 0)}
+                  fallback={0}
+                  onChange={(val) => updateParam("feePct", val)}
                 />
                 <small>%</small>
               </div>
@@ -1111,7 +1139,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
                   type="button"
                   className="export-button"
                   onClick={() =>
-                    exportRowsAsCsv(
+                    exportObjectsToCsv(
                       paperLedgerView === "trades" ? paperTrades : paperOrderLog,
                       `ut_bot_paper_${paperLedgerView}.csv`
                     )
@@ -1230,6 +1258,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            )}
+            {paper.missing_symbols?.length > 0 && (
+              <div className="results-footnote">
+                <span>Unmatched NSE equity tickers skipped: {paper.missing_symbols.join(", ")}</span>
               </div>
             )}
           </section>
@@ -1456,7 +1489,7 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
                   type="button"
                   className="export-button"
                   onClick={() =>
-                    exportRowsAsCsv(
+                    exportObjectsToCsv(
                       resultView === "trades" ? filteredTrades : stocks,
                       `ut_bot_tsl_${resultView}_${result?.timeframe || params.timeframe}.csv`
                     )
@@ -1639,6 +1672,11 @@ export function UtBotTslPanel({ tslState, onTslUpdate }) {
             {result.missing_symbols?.length > 0 && (
               <div className="results-footnote">
                 <span>Unmatched NSE equity tickers skipped: {result.missing_symbols.join(", ")}</span>
+              </div>
+            )}
+            {paper.missing_symbols?.length > 0 && (
+              <div className="results-footnote">
+                <span>Unmatched NSE equity tickers skipped: {paper.missing_symbols.join(", ")}</span>
               </div>
             )}
           </section>
