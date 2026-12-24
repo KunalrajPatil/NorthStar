@@ -104,6 +104,15 @@ const INITIAL_TSL_STATE = {
   autoRefresh: false,
 };
 
+const INITIAL_SHARE_DATA_STATE = {
+  params: {
+    symbol: "RELIANCE",
+    timeframe: "5m",
+    lookbackDays: 5,
+  },
+  result: null,
+};
+
 function App() {
   const [profile, setProfile] = useState(null);
   const [initializing, setInitializing] = useState(true);
@@ -124,6 +133,7 @@ function App() {
   const [liveState, setLiveState] = useState(INITIAL_LIVE_STATE);
   const [backtestState, setBacktestState] = useState(INITIAL_BACKTEST_STATE);
   const [tslState, setTslState] = useState(INITIAL_TSL_STATE);
+  const [shareDataState, setShareDataState] = useState(INITIAL_SHARE_DATA_STATE);
 
   const loadProfile = useCallback(async (silent = false) => {
     if (!silent) setProfileLoading(true);
@@ -293,6 +303,7 @@ function App() {
       setLiveState(INITIAL_LIVE_STATE);
       setBacktestState(INITIAL_BACKTEST_STATE);
       setTslState(INITIAL_TSL_STATE);
+      setShareDataState(INITIAL_SHARE_DATA_STATE);
       setActiveTab("overview");
     }
   }
@@ -338,6 +349,8 @@ function App() {
           onBacktestUpdate={setBacktestState}
           tslState={tslState}
           onTslUpdate={setTslState}
+          shareDataState={shareDataState}
+          onShareDataUpdate={setShareDataState}
         />
       )}
     </div>

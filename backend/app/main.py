@@ -34,7 +34,11 @@ from app.sleeping_stock_strategy import (
 from app.storage import StorageBackend
 from app.ut_bot_strategy import evaluate_ut_bot_strategy
 from app.ut_bot_tsl_paper import UtBotPaperEngine
-from app.ut_bot_tsl_strategy import UtBotTslConfig, evaluate_ut_bot_tsl_portfolio
+from app.ut_bot_tsl_strategy import (
+    UtBotTslConfig,
+    evaluate_ut_bot_tsl_portfolio,
+    normalize_candles_series,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -67,7 +71,7 @@ def _parse_allowed_origins() -> list[str]:
 
 
 ALLOWED_ORIGINS = _parse_allowed_origins()
-INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None}
+INSTRUMENTS_CACHE: dict[str, Any] = {"loaded_at": None, "rows": None, "names": None}
 NIFTY100_CACHE: dict[str, Any] = {"loaded_at": None, "frame": None}
 HIST_MINUTE_CACHE: dict[tuple[str, int, str], list[list[Any]]] = {}
 CACHE_LOCK = threading.RLock()
@@ -382,9 +386,29 @@ def get_upstox_instruments() -> dict[str, str]:
         and item.get("trading_symbol")
         and item.get("instrument_key")
     }
+    names = {
+        item["trading_symbol"].upper(): str(item.get("name") or item["trading_symbol"]).strip()
+        for item in data
+        if item.get("segment") == "NSE_EQ"
+        and item.get("instrument_type") == "EQ"
+        and item.get("trading_symbol")
+        and item.get("instrument_key")
+    }
     with CACHE_LOCK:
-        INSTRUMENTS_CACHE.update({"loaded_at": datetime.now(), "rows": mapping})
+        INSTRUMENTS_CACHE.update({"loaded_at": datetime.now(), "rows": mapping, "names": names})
     return dict(mapping)
+
+
+def get_upstox_instrument_names() -> dict[str, str]:
+    """Return cached {ticker: company_name} mapping populated by get_upstox_instruments."""
+    with CACHE_LOCK:
+        cached_at = INSTRUMENTS_CACHE["loaded_at"]
+        names = INSTRUMENTS_CACHE.get("names")
+        if cached_at and names is not None and datetime.now() - cached_at < timedelta(hours=6):
+            return dict(names)
+    get_upstox_instruments()
+    with CACHE_LOCK:
+        return dict(INSTRUMENTS_CACHE.get("names") or {})
 
 
 def scan_one_stock(
@@ -926,6 +950,127 @@ def fetch_candles_for_timeframe(
         intraday_candles = []
 
     return historical_candles + intraday_candles
+
+
+@app.get("/api/instruments/search")
+def search_instruments(
+    q: str = Query(default="", max_length=60),
+    limit: int = Query(default=12, ge=1, le=30),
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
+    """Search NSE equity symbols and company names from Upstox's cached instrument master."""
+    query_text = q.strip().upper()
+    if not query_text:
+        return {"results": []}
+
+    names = get_upstox_instrument_names()
+    scored: list[tuple[int, str, str]] = []
+    for symbol, name in names.items():
+        upper_name = name.upper()
+        if symbol == query_text:
+            rank = 0
+        elif symbol.startswith(query_text):
+            rank = 1
+        elif query_text in symbol:
+            rank = 2
+        elif upper_name.startswith(query_text):
+            rank = 3
+        elif query_text in upper_name:
+            rank = 4
+        else:
+            continue
+        scored.append((rank, symbol, name))
+
+    scored.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+    return {
+        "results": [{"symbol": sym, "name": name} for _, sym, name in scored[:limit]],
+    }
+
+
+@app.get("/api/candles")
+def get_share_ohlc_candles(
+    symbol: str = Query(min_length=1, max_length=40),
+    timeframe: str = Query(default="5m"),
+    lookback_days: int = Query(default=5, ge=1, le=3650),
+    _: None = Depends(require_workspace_access),
+) -> dict[str, Any]:
+    """Return clean OHLC candles (time, open, high, low, close) for one NSE stock and timeframe."""
+    if timeframe not in TIMEFRAME_CONFIG:
+        raise HTTPException(
+            status_code=422,
+            detail=f"timeframe must be one of: {', '.join(TIMEFRAME_CONFIG.keys())}.",
+        )
+    unit, _interval = TIMEFRAME_CONFIG[timeframe]
+    if unit == "minutes" and lookback_days > 90:
+        raise HTTPException(status_code=422, detail="Intraday minute lookback is capped at 90 days.")
+
+    access_token = load_access_token()
+    if not access_token:
+        raise HTTPException(status_code=401, detail="Please log in to Upstox before fetching share data.")
+
+    clean_symbol = symbol.strip().upper()
+    if not clean_symbol:
+        raise HTTPException(status_code=422, detail="Please enter a stock ticker symbol.")
+
+    instrument_keys = get_upstox_instruments()
+    instrument_key = instrument_keys.get(clean_symbol)
+    if not instrument_key:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Ticker '{clean_symbol}' was not found in Upstox NSE equity instruments.",
+        )
+
+    company_name = get_upstox_instrument_names().get(clean_symbol, clean_symbol)
+    tz_ist = ZoneInfo("Asia/Kolkata")
+    today = datetime.now(tz_ist).date()
+    cutoff_date = today - timedelta(days=lookback_days)
+
+    try:
+        raw_candles = fetch_candles_for_timeframe(
+            instrument_key,
+            access_token,
+            timeframe,
+            lookback_days,
+            today,
+        )
+    except HTTPException as exc:
+        if exc.status_code in (401, 403):
+            clear_session()
+        raise
+
+    frame = normalize_candles_series(raw_candles)
+    rows: list[dict[str, Any]] = []
+    if not frame.empty:
+        ts_series = frame["timestamp"]
+        if ts_series.dt.tz is not None:
+            local_ts = ts_series.dt.tz_convert(tz_ist)
+        else:
+            local_ts = ts_series
+        frame = frame.assign(local_ts=local_ts)
+        frame = frame[frame["local_ts"].dt.date >= cutoff_date].reset_index(drop=True)
+        time_fmt = "%Y-%m-%d %H:%M" if unit == "minutes" else "%Y-%m-%d"
+        rows = [
+            {
+                "time": item.local_ts.strftime(time_fmt),
+                "open": round(float(item.open), 2),
+                "high": round(float(item.high), 2),
+                "low": round(float(item.low), 2),
+                "close": round(float(item.close), 2),
+            }
+            for item in frame.itertuples(index=False)
+        ]
+
+    return {
+        "symbol": clean_symbol,
+        "company": company_name,
+        "timeframe": timeframe,
+        "lookback_days": lookback_days,
+        "count": len(rows),
+        "first_time": rows[0]["time"] if rows else None,
+        "last_time": rows[-1]["time"] if rows else None,
+        "candles": rows,
+        "generated_at": datetime.now(tz_ist).isoformat(timespec="seconds"),
+    }
 
 
 @app.get("/api/strategy/ut-bot-tsl")

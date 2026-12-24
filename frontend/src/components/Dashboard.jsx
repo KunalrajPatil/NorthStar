@@ -9,6 +9,7 @@ import {
   CircleHelp,
   Command,
   Crosshair,
+  FileSpreadsheet,
   History,
   LayoutDashboard,
   LockKeyhole,
@@ -24,6 +25,7 @@ import { BacktestPanel } from "./BacktestPanel";
 import { Brand } from "./Brand";
 import { LiveStrategyPanel } from "./LiveStrategyPanel";
 import { SetupGuideModal } from "./SetupGuideModal";
+import { ShareDataPanel } from "./ShareDataPanel";
 import { SignalsPanel } from "./SignalsPanel";
 import { UtBotTslPanel } from "./UtBotTslPanel";
 
@@ -34,6 +36,7 @@ const TABS = [
   { id: "live", label: "Live UT Bot", icon: Radio },
   { id: "ut-tsl", label: "UT Bot TSL", icon: Crosshair },
   { id: "backtest", label: "Backtest", icon: History },
+  { id: "share-data", label: "Share Data", icon: FileSpreadsheet },
 ];
 
 export function Dashboard({
@@ -52,6 +55,8 @@ export function Dashboard({
   onBacktestUpdate,
   tslState,
   onTslUpdate,
+  shareDataState,
+  onShareDataUpdate,
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -262,6 +267,8 @@ export function Dashboard({
                   ? "PINE V5 · STEPPED TRAILING SL"
                   : activeTab === "backtest"
                   ? "NIFTY 100 · MULTI-YEAR BACKTEST"
+                  : activeTab === "share-data"
+                  ? "UPSTOX V3 · OHLC EXPORT"
                   : "ACCOUNT OVERVIEW"}
               </div>
               <h1>
@@ -275,6 +282,8 @@ export function Dashboard({
                   ? "UT Bot Stepped TSL"
                   : activeTab === "backtest"
                   ? "Strategy Backtest"
+                  : activeTab === "share-data"
+                  ? "Share Data"
                   : "Market signals"}
               </h1>
               <p>
@@ -288,6 +297,8 @@ export function Dashboard({
                   ? "Long & short UT Bot reversals with adjustable timeframe, target, initial SL, and stepped trailing SL."
                   : activeTab === "backtest"
                   ? "Simulate the Sleeping Stock Breakout + Retest Pine strategy across Nifty 100 and track overall P&L."
+                  : activeTab === "share-data"
+                  ? "Generate clean Time, Open, High, Low, and Close candles for any NSE stock and timeframe."
                   : "Scan Nifty 100 constituents for recent daily SMA crossovers and volume confirmation."}
               </p>
             </div>
@@ -330,6 +341,11 @@ export function Dashboard({
             <UtBotTslPanel tslState={tslState} onTslUpdate={onTslUpdate} />
           ) : activeTab === "backtest" ? (
             <BacktestPanel backtestState={backtestState} onBacktestUpdate={onBacktestUpdate} />
+          ) : activeTab === "share-data" ? (
+            <ShareDataPanel
+              shareDataState={shareDataState}
+              onShareDataUpdate={onShareDataUpdate}
+            />
           ) : (
             <OverviewPanel
               profile={profile}
